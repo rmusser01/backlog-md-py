@@ -26,16 +26,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # `python -m mypy`, errors per file.
 MYPY_ERRORS = {
-    "src/backlog_py/browser/service.py": 23,
+    "src/backlog_py/browser/service.py": 10,
     "src/backlog_py/cli/main.py": 3,
     "src/backlog_py/core/repository.py": 4,
     "src/backlog_py/mcp/protocol.py": 1,
     "src/backlog_py/mcp/tools.py": 2,
-    "src/backlog_py/orchestration/reports.py": 2,
+    "src/backlog_py/orchestration/reports.py": 1,
     "src/backlog_py/orchestration/service.py": 1,
     "src/backlog_py/runtime/locks.py": 4,
     "src/backlog_py/tui/app.py": 1,
-    "src/backlog_py/tui/data.py": 11,
     "src/backlog_py/tui/models.py": 3,
     "src/backlog_py/tui/screens.py": 1,
     "src/backlog_py/tui/widgets.py": 2,

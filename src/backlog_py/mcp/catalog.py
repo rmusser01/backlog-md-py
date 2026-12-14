@@ -290,7 +290,20 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         ),
         tool_registry.project_status,
     ),
-    ToolDefinition("task_board", "Return tasks grouped by board status.", _project_schema(), tool_registry.task_board),
+    ToolDefinition(
+        "task_board",
+        "Return tasks grouped by board status.",
+        _project_schema(
+            {
+                "detailed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include each task's Markdown, queue category, effective status and version.",
+                }
+            }
+        ),
+        tool_registry.task_board,
+    ),
     ToolDefinition(
         "task_list",
         "List tasks in a Backlog.md project.",
@@ -416,6 +429,11 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
                     "description": "Refuse the edit and write nothing unless the task's current status is exactly this.",
                 },
                 "if_status": {"type": "string", "description": "Alias for ifStatus."},
+                "ifUnchanged": _metadata_schema(
+                    "Require matching original values for title, status, description, priority, milestone, "
+                    "assignees, labels or dependencies. Use arrays for the last three."
+                ),
+                "if_unchanged": _metadata_schema("Alias for ifUnchanged."),
                 "acceptanceCriteria": _string_or_string_array_schema(
                     "Acceptance criteria to add; alias for acceptanceCriteriaAdd."
                 ),
@@ -541,7 +559,7 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "orchestration_claim_task",
-        "Claim a task for orchestration work.",
+        "Claim a task once all its dependencies are complete.",
         _orchestration_workflow_mutation_schema(claim=True),
         tool_registry.orchestration_claim_task,
     ),

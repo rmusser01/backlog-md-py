@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -129,13 +130,16 @@ class CreateTaskDialog(ModalScreen[CreateTaskInput | None]):
         )
 
 
-class EditTaskDialog(ModalScreen[EditTaskInput | None]):
+class EditTaskDialog(ModalScreen[TaskView | None]):
     BINDINGS = [("escape", "cancel", "Cancel")]
 
-    def __init__(self, task: TaskView, statuses: tuple[str, ...]) -> None:
+    def __init__(
+        self, task: TaskView, statuses: tuple[str, ...], save: Callable[[str, EditTaskInput], TaskView]
+    ) -> None:
         super().__init__()
         self.task_view = task
         self.statuses = statuses
+        self.save = save
 
     def compose(self) -> ComposeResult:
         with Vertical(id="edit-dialog", classes="dialog"):
@@ -148,10 +152,11 @@ class EditTaskDialog(ModalScreen[EditTaskInput | None]):
             yield Input(value=self.task_view.milestone or "", placeholder="Milestone", id="edit-milestone")
             yield Input(value=", ".join(self.task_view.dependencies), placeholder="Dependencies", id="edit-dependencies")
             yield TextArea(self.task_view.description, id="edit-description", compact=True)
-            yield Label("", id="edit-error")
+            yield Label("", id="edit-error", markup=False)
             yield Button("Update", id="edit-submit", variant="primary")
 
     def on_mount(self) -> None:
+        self._initial = self._values()
         self.set_focus(self.query_one("#edit-title", Input))
 
     def key_enter(self) -> None:
@@ -162,33 +167,57 @@ class EditTaskDialog(ModalScreen[EditTaskInput | None]):
             self._submit()
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        if not self.query_one("#edit-submit", Button).disabled:
+            self.dismiss(None)
+
+    def _values(self) -> dict[str, Any]:
+        return {
+            "title": self.query_one("#edit-title", Input).value.strip(),
+            "status": self.query_one("#edit-status", Input).value.strip(),
+            "description": self.query_one("#edit-description", TextArea).text.strip(),
+            "priority": _optional_input(self.query_one("#edit-priority", Input).value),
+            "assignees": parse_multivalue(self.query_one("#edit-assignees", Input).value),
+            "labels": parse_multivalue(self.query_one("#edit-labels", Input).value),
+            "milestone": _optional_input(self.query_one("#edit-milestone", Input).value),
+            "dependencies": parse_multivalue(self.query_one("#edit-dependencies", Input).value),
+        }
 
     def _submit(self) -> None:
-        title = self.query_one("#edit-title", Input).value.strip()
-        if not title:
+        submit = self.query_one("#edit-submit", Button)
+        if submit.disabled:
+            return
+        values = self._values()
+        if not values["title"]:
             self.query_one("#edit-error", Label).update("Title is required")
             return
-        status = self.query_one("#edit-status", Input).value.strip()
-        if status not in self.statuses:
+        if values["status"] not in self.statuses:
             self.query_one("#edit-error", Label).update("Status must be one of the available board statuses")
             return
-        priority = _optional_input(self.query_one("#edit-priority", Input).value)
-        milestone = _optional_input(self.query_one("#edit-milestone", Input).value)
-        self.dismiss(
-            EditTaskInput(
-                title=title,
-                status=status,
-                description=self.query_one("#edit-description", TextArea).text.strip(),
-                priority=priority,
-                clear_priority=priority is None,
-                assignees=parse_multivalue(self.query_one("#edit-assignees", Input).value),
-                labels=parse_multivalue(self.query_one("#edit-labels", Input).value),
-                milestone=milestone,
-                clear_milestone=milestone is None,
-                dependencies=parse_multivalue(self.query_one("#edit-dependencies", Input).value),
-            )
+        changes = {name: value for name, value in values.items() if value != self._initial[name]}
+        if not changes:
+            self.dismiss(None)
+            return
+        expected = {}
+        for name in changes:
+            original = getattr(self.task_view, name)
+            expected[name] = list(original) if isinstance(original, tuple) else original
+        edit = EditTaskInput(
+            **changes,
+            clear_priority="priority" in changes and values["priority"] is None,
+            clear_milestone="milestone" in changes and values["milestone"] is None,
+            if_unchanged=expected,
         )
+        submit.disabled = True
+        self.run_worker(self._save(edit))
+
+    async def _save(self, edit: EditTaskInput) -> None:
+        try:
+            updated = await asyncio.to_thread(self.save, self.task_view.id, edit)
+        except Exception as exc:
+            self.query_one("#edit-error", Label).update(str(exc))
+            self.query_one("#edit-submit", Button).disabled = False
+            return
+        self.dismiss(updated)
 
 
 class TaskMarkdownPreviewDialog(ModalScreen[None]):

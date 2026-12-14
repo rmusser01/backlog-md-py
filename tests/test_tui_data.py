@@ -1,6 +1,7 @@
 import json
 import shutil
 import threading
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,11 +12,15 @@ from backlog_py.core.decisions import DecisionService
 from backlog_py.core.documents import DocumentService
 from backlog_py.core.repository import MutableRepository, ReadOnlyRepository
 from backlog_py.daemon.lifecycle import DaemonNotRunningError
+from backlog_py.mcp.http_server import create_mcp_http_server, endpoint_for_server
+from backlog_py.orchestration import OrchestrationService
+from backlog_py.storage import config as config_storage
 from backlog_py.storage.project import discover_project
 from backlog_py.tui.data import (
     DaemonBoardDataSource,
     DaemonMcpClient,
     DaemonMutationError,
+    DaemonReadError,
     LocalBoardDataSource,
     create_board_data_source,
 )
@@ -144,6 +149,14 @@ def test_local_data_source_updates_safe_settings_under_project_lock(tmp_path, mo
     shutil.copytree(FIXTURE_REPO, repo)
     project = discover_project(Path.cwd(), explicit_cwd=repo)
     operations = []
+    writes = []
+    original_write = config_storage._atomic_write_text
+
+    def count_write(path, *args, **kwargs):
+        writes.append(path)
+        return original_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(config_storage, "_atomic_write_text", count_write)
 
     def fake_lock(project_arg, operation, fn):
         operations.append((project_arg.root, operation))
@@ -154,7 +167,7 @@ def test_local_data_source_updates_safe_settings_under_project_lock(tmp_path, mo
     settings_input = tui_models.SettingsInput(
         project_name="TUI project",
         default_assignee="codex",
-        default_status="Ready",
+        default_status="ready",
         date_format="dd/mm/yyyy",
         include_datetime_in_dates=False,
         default_port=6543,
@@ -185,6 +198,53 @@ def test_local_data_source_updates_safe_settings_under_project_lock(tmp_path, mo
     assert source.project.config.project_name == "TUI project"
     assert source.load_board().statuses == ("Ready", "In Progress", "Done")
     assert operations == [(repo, "tui_config_settings_update")]
+    assert writes == [project.config_path]
+
+
+@pytest.mark.parametrize("daemon", [False, True])
+@pytest.mark.parametrize(
+    ("statuses", "default", "message"),
+    [
+        (("To Do", "Done"), "To Do", "still used by active task TASK-1"),
+        (("In Progress", "Done"), "To Do", "must be included"),
+        (("To Do", "In Progress", "Café", "CAFE\u0301"), "To Do", "unique"),
+    ],
+)
+def test_tui_invalid_status_changes_leave_settings_intact(tmp_path, daemon, statuses, default, message):
+    repo = tmp_path / "repo"
+    shutil.copytree(FIXTURE_REPO, repo)
+    project = discover_project(Path.cwd(), explicit_cwd=repo)
+    source = (
+        DaemonBoardDataSource(project, "http://127.0.0.1:1/mcp", "unused") if daemon else LocalBoardDataSource(project)
+    )
+    before = project.config_path.read_bytes()
+    values = asdict(source.load_settings())
+    values.update(project_name="Changed", statuses=statuses, default_status=default)
+    with pytest.raises(ValueError, match=message):
+        source.update_settings(tui_models.SettingsInput(**values))
+    assert project.config_path.read_bytes() == before
+    assert source.project == project
+
+
+def test_tui_late_config_error_does_not_save_earlier_fields(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    shutil.copytree(FIXTURE_REPO, repo)
+    project = discover_project(Path.cwd(), explicit_cwd=repo)
+    source = LocalBoardDataSource(project)
+    before = project.config_path.read_bytes()
+    original_apply = config_storage._apply_config_value
+
+    def fail_on_statuses(raw, key, value):
+        if key == "statuses":
+            raise ValueError("Unwritable statuses")
+        return original_apply(raw, key, value)
+
+    monkeypatch.setattr(config_storage, "_apply_config_value", fail_on_statuses)
+    values = asdict(source.load_settings())
+    values["project_name"] = "Partial edit"
+    with pytest.raises(ValueError, match="Unwritable statuses"):
+        source.update_settings(tui_models.SettingsInput(**values))
+    assert project.config_path.read_bytes() == before
 
 
 def test_local_data_source_rejects_invalid_settings_without_partial_mutation(tmp_path):
@@ -254,45 +314,60 @@ def test_local_data_source_rejects_invalid_dod_defaults_without_partial_mutation
     assert project.config_path.read_text(encoding="utf-8") == before
 
 
-def test_daemon_data_source_loads_board_with_task_view_hydration():
+def test_daemon_board_matches_local_details_with_one_http_call(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    shutil.copytree(FIXTURE_REPO, repo)
+    project = discover_project(Path.cwd(), explicit_cwd=repo)
+    repository = MutableRepository(project)
+    task = repository.create_task(title="Build", labels=["build"], acceptance_criteria=["Verify"])
+    repository.create_task(title="Ship", dependencies=[task.id])
+    OrchestrationService(project).claim_task(task.id, actor="alex", expected_version=0)
+    local = LocalBoardDataSource(project).load_board()
+    calls = []
+    original = DaemonMcpClient.call_tool
+
+    def counted(self, name, arguments):
+        calls.append((name, arguments))
+        return original(self, name, arguments)
+
+    monkeypatch.setattr(DaemonMcpClient, "call_tool", counted)
+    with create_mcp_http_server(host="127.0.0.1", port=0, token="test-token") as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            source = DaemonBoardDataSource(project, endpoint_for_server(server), "test-token")
+            snapshot = source.load_board()
+        finally:
+            server.shutdown()
+            thread.join()
+    assert calls == [("task_board", {"project": str(project.root), "detailed": True})]
+    assert snapshot.columns == local.columns
+
+
+def test_daemon_data_source_reads_complete_rows_in_one_request():
     project = discover_project(Path.cwd(), explicit_cwd=FIXTURE_REPO)
     task = ReadOnlyRepository(project).get_task("TASK-1")
-    relative_path = task.path.relative_to(project.root).as_posix()
-    daemon = _FakeMcpDaemon(
-        {
-            "task_board": {
-                "In Progress": [
-                    {
-                        "id": task.id,
-                        "title": task.title,
-                        "status": task.status,
-                        "description": task.description,
-                        "path": relative_path,
-                    }
-                ]
-            },
-            "task_view": {
-                "id": task.id,
-                "title": task.title,
-                "status": task.status,
-                "description": task.description,
-                "path": relative_path,
-                "raw_source": task.raw_source,
-                "queueCategory": "eligible",
-                "effectiveStatus": "inprogress",
-                "runHistoryEvents": [
-                    {
-                        "eventId": "run-1",
-                        "type": "record_run",
-                        "actor": "codex",
-                        "timestamp": "2026-06-26T18:04:00Z",
-                        "result": "succeeded",
-                        "summary": "Verified.",
-                    }
-                ],
-            },
-        }
-    )
+    detail = {
+        "id": task.id,
+        "title": task.title,
+        "status": task.status,
+        "description": task.description,
+        "path": task.path.relative_to(project.root).as_posix(),
+        "raw_source": task.raw_source,
+        "queueCategory": "eligible",
+        "effectiveStatus": "inprogress",
+        "runHistoryEvents": [
+            {
+                "eventId": "run-1",
+                "type": "record_run",
+                "actor": "codex",
+                "timestamp": "2026-06-26T18:04:00Z",
+                "result": "succeeded",
+                "summary": "Verified.",
+            }
+        ],
+    }
+    daemon = _FakeMcpDaemon({"task_board": {"In Progress": [detail]}})
     try:
         source = DaemonBoardDataSource(project, endpoint=daemon.endpoint, token="secret")
         snapshot = source.load_board()
@@ -307,10 +382,19 @@ def test_daemon_data_source_loads_board_with_task_view_hydration():
     assert snapshot.columns["In Progress"][0].queue_category == "eligible"
     assert snapshot.columns["In Progress"][0].effective_status == "inprogress"
     assert snapshot.columns["In Progress"][0].run_history_events[0].summary == "Verified."
-    assert [(request["tool"], request["arguments"].get("task_id")) for request in daemon.tool_calls] == [
-        ("task_board", None),
-        ("task_view", "TASK-1"),
-    ]
+    assert [request["tool"] for request in daemon.tool_calls] == ["task_board"]
+
+
+def test_daemon_summary_only_board_triggers_local_fallback():
+    project = discover_project(Path.cwd(), explicit_cwd=FIXTURE_REPO)
+    daemon = _FakeMcpDaemon({"task_board": {"To Do": [{"id": "TASK-1"}]}})
+    try:
+        source = DaemonBoardDataSource(project, endpoint=daemon.endpoint, token="secret")
+        with pytest.raises(DaemonReadError, match="task details"):
+            source.load_board()
+    finally:
+        daemon.shutdown()
+    assert [request["tool"] for request in daemon.tool_calls] == ["task_board"]
 
 
 def test_daemon_data_source_orders_columns_by_configured_statuses():
@@ -328,17 +412,10 @@ def test_daemon_data_source_orders_columns_by_configured_statuses():
                         "status": task.status,
                         "description": task.description,
                         "path": relative_path,
+                        "raw_source": task.raw_source,
                     }
                 ],
                 "To Do": [],
-            },
-            "task_view": {
-                "id": task.id,
-                "title": task.title,
-                "status": task.status,
-                "description": task.description,
-                "path": relative_path,
-                "raw_source": task.raw_source,
             },
         }
     )
@@ -403,6 +480,7 @@ def test_daemon_mutations_call_expected_tools_and_return_task_views():
                 dependencies=("TASK-2",),
             ),
         )
+        source.edit_task("TASK-1", EditTaskInput(title="New title", if_unchanged={"title": task.title}))
         archived = source.archive_task("TASK-1")
     finally:
         daemon.shutdown()
@@ -442,6 +520,15 @@ def test_daemon_mutations_call_expected_tools_and_return_task_views():
                 "labels": ["tui", "metadata"],
                 "milestone": None,
                 "dependencies": ["TASK-2"],
+            },
+        ),
+        (
+            "task_edit",
+            {
+                "project": str(project.root),
+                "task_id": "TASK-1",
+                "title": "New title",
+                "ifUnchanged": {"title": task.title},
             },
         ),
         ("task_archive", {"project": str(project.root), "task_id": "TASK-1"}),

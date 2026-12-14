@@ -11,7 +11,6 @@ import os
 import re
 import socket
 import threading
-import unicodedata
 import webbrowser
 from dataclasses import dataclass, replace
 from html import escape
@@ -19,7 +18,7 @@ from http import HTTPStatus
 from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable, Mapping, Sequence, TypedDict
+from typing import Mapping, Sequence, TypedDict
 from urllib.parse import parse_qs, unquote, urlparse
 
 from loguru import logger
@@ -37,12 +36,15 @@ from backlog_py.core.milestones import (
 )
 from backlog_py.core.models import BacklogConfig, BacklogProject
 from backlog_py.core.repository import (
+    ChecklistEdit,
     MutableRepository,
     ReadOnlyRepository,
     TaskMutationError,
     TaskRecord,
+    checklist_edit_arguments,
     normalize_ordinal_value,
 )
+from backlog_py.core.status_settings import StatusSettingsConflict, status_key, validate_status_settings
 from backlog_py.markdown.task_parser import _parse_checklist_items
 from backlog_py.orchestration import (
     OrchestrationQueueItem,
@@ -627,7 +629,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
             if value is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Query parameter value is required"})
                 return
-            self._send_json(HTTPStatus.OK, {"key": _status_key(value)})
+            self._send_json(HTTPStatus.OK, {"key": status_key(value)})
             return
         if path == "/api/settings/dod-defaults":
             self._send_json(
@@ -775,7 +777,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 def update_project() -> BacklogProject:
                     project = self.server.project
                     project = replace(project, config=load_config(project.config_path))
-                    validated_settings = _validate_status_settings(project.config, settings, self._local_tasks)
+                    validated_settings = validate_status_settings(project.config, settings, self._local_tasks)
                     config = set_config_values(project, validated_settings)
                     updated_project = replace(project, config=config)
                     self.server.project = updated_project
@@ -786,7 +788,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                     "browser_config_settings_update",
                     update_project,
                 )
-            except _BrowserConflictError as exc:
+            except StatusSettingsConflict as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
             except (json.JSONDecodeError, ValueError) as exc:
@@ -979,19 +981,15 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
                 return
             try:
-                payload = _require_json_object(self._read_json_body())
-                edit_kwargs = _task_edit_kwargs_from_payload(payload)
-                revision = _required_string_field(payload, "revision") if "revision" in payload else None
+                edit_payload = _require_json_object(self._read_json_body())
+                edit_kwargs = _task_edit_kwargs_from_payload(edit_payload)
 
                 def edit_task() -> TaskRecord:
                     repository = _mutable_browser_task_repository(
                         self.server.project, edit_task_id, self.server.scan_cache
                     )
                     current = repository.get_task(edit_task_id)
-                    if revision is not None and revision != _task_revision(current):
-                        raise _BrowserConflictError(
-                            "This task changed while you were editing. Reopen it to see the latest version."
-                        )
+                    _check_task_revision(current, edit_payload)
                     if "acceptance_criteria" in edit_kwargs:
                         _retain_acceptance_checks(current, edit_kwargs)
                     return repository.edit_task(edit_task_id, **edit_kwargs)
@@ -1026,12 +1024,14 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
                 return
             try:
-                checklist_kwargs = _task_checklist_kwargs_from_payload(self._read_json_body())
+                payload = _require_json_object(self._read_json_body())
+                checklist_kwargs = _task_checklist_kwargs_from_payload(payload)
 
                 def edit_task_checklist() -> TaskRecord:
                     repository = _mutable_browser_task_repository(
                         self.server.project, checklist_task_id, self.server.scan_cache
                     )
+                    _check_task_revision(repository.get_task(checklist_task_id), payload)
                     return repository.edit_task(checklist_task_id, **checklist_kwargs)
 
                 task = with_project_write_lock(
@@ -1039,6 +1039,9 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                     "browser_task_checklist",
                     edit_task_checklist,
                 )
+            except _BrowserConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
             except KeyError:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Task not found: {checklist_task_id}"})
                 return
@@ -1940,6 +1943,13 @@ def _task_revision(task: TaskRecord) -> str:
     return hashlib.sha256(os.fsencode(task.path) + b"\0" + task.raw_source.encode("utf-8")).hexdigest()
 
 
+def _check_task_revision(task: TaskRecord, payload: dict[object, object]) -> None:
+    if "revision" in payload and _required_string_field(payload, "revision") != _task_revision(task):
+        raise _BrowserConflictError(
+            "This task changed while you were editing. Reopen it to see the latest version."
+        )
+
+
 def _task_record_is_mutable(
     task: TaskRecord,
     local_task_signatures: set[tuple[str, Path, str]],
@@ -2048,8 +2058,8 @@ def _task_detail_payload(
         repository=repository,
     )
     description = task.description_or_legacy_body
-    implementation_notes = _section_content(task, "IMPLEMENTATION_NOTES")
-    final_summary = _section_content(task, "FINAL_SUMMARY")
+    implementation_notes = task.section_content("IMPLEMENTATION_NOTES")
+    final_summary = task.section_content("FINAL_SUMMARY")
     run_history = parse_run_history(task.raw_source)
     payload.update(
         {
@@ -2081,11 +2091,6 @@ def _checklist_payload(task: TaskRecord, marker: str) -> list[dict[str, object]]
         }
         for item in task.parsed.checklists.get(marker, [])
     ]
-
-
-def _section_content(task: TaskRecord, section_name: str) -> str:
-    section = task.parsed.sections.get(section_name)
-    return "" if section is None else section.content.strip()
 
 
 def _markdown_to_html(text: str) -> str:
@@ -2680,32 +2685,41 @@ def _task_create_kwargs_from_payload(payload: object) -> dict[str, object]:
     return create_kwargs
 
 
-def _task_edit_kwargs_from_payload(payload: object) -> dict[str, object]:
-    if not isinstance(payload, dict):
-        raise ValueError("Request body must be a JSON object")
-    edit_kwargs: dict[str, object] = {}
+class _BrowserTaskEdit(ChecklistEdit, total=False):
+    title: str
+    status: str
+    description: str
+    notes: str
+    final_summary: str
+    acceptance_criteria: list[str]
+    assignees: list[str]
+    labels: list[str]
+    priority: str
+    clear_priority: bool
+    milestone: str
+    clear_milestone: bool
+
+
+def _task_edit_kwargs_from_payload(payload: dict[object, object]) -> _BrowserTaskEdit:
+    edit_kwargs: _BrowserTaskEdit = {}
     if "title" in payload:
         edit_kwargs["title"] = _required_string_field(payload, "title")
     if "status" in payload:
         edit_kwargs["status"] = _task_status_from_payload(payload)
-    for payload_key, repository_key in (
-        ("description", "description"),
-        ("implementationNotes", "notes"),
-        ("finalSummary", "final_summary"),
-    ):
-        if payload_key in payload:
-            edit_kwargs[repository_key] = _required_text_field(payload, payload_key)
-    value = _optional_string_list_field(payload, "acceptanceCriteria")
-    if value is not None:
-        edit_kwargs["acceptance_criteria"] = value
-    for payload_key, repository_key in (("assignees", "assignees"), ("labels", "labels")):
-        value = _optional_string_list_field(payload, payload_key)
-        if value is not None:
-            edit_kwargs[repository_key] = value
-    if "priority" in payload:
-        value = _optional_string_field(payload, "priority")
-        if value is not None:
-            edit_kwargs["priority"] = value
+    if "description" in payload:
+        edit_kwargs["description"] = _required_text_field(payload, "description")
+    if "implementationNotes" in payload:
+        edit_kwargs["notes"] = _required_text_field(payload, "implementationNotes")
+    if "finalSummary" in payload:
+        edit_kwargs["final_summary"] = _required_text_field(payload, "finalSummary")
+    if (criteria := _optional_string_list_field(payload, "acceptanceCriteria")) is not None:
+        edit_kwargs["acceptance_criteria"] = criteria
+    if (assignees := _optional_string_list_field(payload, "assignees")) is not None:
+        edit_kwargs["assignees"] = assignees
+    if (labels := _optional_string_list_field(payload, "labels")) is not None:
+        edit_kwargs["labels"] = labels
+    if (priority := _optional_string_field(payload, "priority")) is not None:
+        edit_kwargs["priority"] = priority
     if "clearPriority" in payload:
         clear_priority = payload["clearPriority"]
         if not isinstance(clear_priority, bool):
@@ -2727,7 +2741,7 @@ def _task_edit_kwargs_from_payload(payload: object) -> dict[str, object]:
     return edit_kwargs
 
 
-def _retain_acceptance_checks(task: TaskRecord, edits: dict[str, object]) -> None:
+def _retain_acceptance_checks(task: TaskRecord, edits: _BrowserTaskEdit) -> None:
     criteria = edits.get("acceptance_criteria")
     if not isinstance(criteria, list):
         return
@@ -2750,11 +2764,9 @@ def _retain_acceptance_checks(task: TaskRecord, edits: dict[str, object]) -> Non
         edits["check_ac"] = checked
 
 
-def _task_checklist_kwargs_from_payload(payload: object) -> dict[str, object]:
-    if not isinstance(payload, dict):
-        raise ValueError("Request body must be a JSON object")
+def _task_checklist_kwargs_from_payload(payload: dict[object, object]) -> ChecklistEdit:
     section = payload.get("section")
-    if section not in {"acceptanceCriteria", "definitionOfDone"}:
+    if section not in ("acceptanceCriteria", "definitionOfDone"):
         raise ValueError("Request body field section must be acceptanceCriteria or definitionOfDone")
     index = payload.get("index")
     if isinstance(index, bool) or not isinstance(index, int) or index < 1:
@@ -2762,9 +2774,8 @@ def _task_checklist_kwargs_from_payload(payload: object) -> dict[str, object]:
     checked = payload.get("checked")
     if not isinstance(checked, bool):
         raise ValueError("Request body field checked must be a boolean")
-    if section == "acceptanceCriteria":
-        return {"check_ac" if checked else "uncheck_ac": [index]}
-    return {"check_dod" if checked else "uncheck_dod": [index]}
+    marker = "AC" if section == "acceptanceCriteria" else "DOD"
+    return checklist_edit_arguments(marker, index, checked=checked)
 
 
 def _dod_defaults_items_from_payload(payload: object) -> list[str]:
@@ -2788,19 +2799,15 @@ def _config_settings_payload(
         "defaultAssignee": config.default_assignee,
         "defaultPort": config.default_port,
         "defaultStatus": config.default_status,
-        "defaultStatusKey": _status_key(config.default_status),
+        "defaultStatusKey": status_key(config.default_status),
         "includeDatetimeInDates": config.include_datetime_in_dates,
         "projectName": config.project_name,
         "remoteOperations": config.remote_operations,
         "statusRows": status_rows,
-        "statusKeys": [_status_key(str(row["name"])) for row in status_rows],
+        "statusKeys": [status_key(str(row["name"])) for row in status_rows],
         "statuses": list(config.statuses or []),
         "zeroPaddedIds": config.zero_padded_ids,
     }
-
-
-def _status_key(status: str) -> str:
-    return unicodedata.normalize("NFC", status).casefold()
 
 
 def _status_rows(config: BacklogConfig, tasks: Sequence[TaskRecord]) -> list[dict[str, object]]:
@@ -2809,67 +2816,20 @@ def _status_rows(config: BacklogConfig, tasks: Sequence[TaskRecord]) -> list[dic
         statuses = []
         seen_statuses: set[str] = set()
         for task in tasks:
-            key = _status_key(task.status)
+            key = status_key(task.status)
             if key not in seen_statuses:
                 seen_statuses.add(key)
                 statuses.append(task.status)
 
-    default_key = _status_key(config.default_status)
-    if default_key not in {_status_key(status) for status in statuses}:
+    default_key = status_key(config.default_status)
+    if default_key not in {status_key(status) for status in statuses}:
         statuses.append(config.default_status)
 
     counts: dict[str, int] = {}
     for task in tasks:
-        key = _status_key(task.status)
+        key = status_key(task.status)
         counts[key] = counts.get(key, 0) + 1
-    return [{"name": status, "taskCount": counts.get(_status_key(status), 0)} for status in statuses]
-
-
-def _validate_status_settings(
-    current: BacklogConfig,
-    updates: Mapping[str, str],
-    local_tasks: Callable[[], Sequence[TaskRecord]],
-) -> dict[str, str]:
-    if "statuses" not in updates and "defaultStatus" not in updates:
-        return dict(updates)
-
-    validated = dict(updates)
-    default = updates.get("defaultStatus", current.default_status)
-    if "statuses" in updates:
-        statuses = json.loads(updates["statuses"])
-        if not isinstance(statuses, list) or not all(isinstance(status, str) for status in statuses):
-            raise ValueError("Request body setting statuses must be a list of strings")
-        status_by_key: dict[str, str] = {}
-        for status in statuses:
-            key = _status_key(status)
-            if key in status_by_key:
-                raise ValueError("Request body setting statuses must be case-insensitively unique")
-            status_by_key[key] = status
-
-        canonical_default = status_by_key.get(_status_key(default))
-        if canonical_default is None:
-            raise _BrowserConflictError(f'Default status "{default}" must be included in statuses')
-        if "defaultStatus" in updates or canonical_default != current.default_status:
-            validated["defaultStatus"] = canonical_default
-
-        tasks = local_tasks()
-        prior_statuses = current.statuses or [*(task.status for task in tasks), current.default_status]
-        prior_status_keys = {_status_key(status) for status in prior_statuses}
-        for task in tasks:
-            task_status_key = _status_key(task.status)
-            if task_status_key in prior_status_keys and task_status_key not in status_by_key:
-                raise _BrowserConflictError(f'Status "{task.status}" is still used by active task {task.id}')
-        return validated
-
-    configured_by_key: dict[str, str] = {}
-    for status in current.statuses or []:
-        configured_by_key.setdefault(_status_key(status), status)
-    if configured_by_key:
-        canonical_default = configured_by_key.get(_status_key(default))
-        if canonical_default is None:
-            raise _BrowserConflictError(f'Default status "{default}" must be included in statuses')
-        validated["defaultStatus"] = canonical_default
-    return validated
+    return [{"name": status, "taskCount": counts.get(status_key(status), 0)} for status in statuses]
 
 
 def _config_settings_from_payload(payload: object) -> dict[str, str]:

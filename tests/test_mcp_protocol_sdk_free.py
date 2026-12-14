@@ -615,6 +615,33 @@ def test_tools_call_orchestration_split_task_creates_children(tmp_path):
     assert parsed.events[0].split_mode == "child"
 
 
+def test_tools_call_blocked_claim_reports_missing_dependencies(tmp_path):
+    repo = _repo(tmp_path)
+    path = _task_path(repo)
+    path.write_text(path.read_text().replace("id: TASK-1", "id: TASK-1\ndependencies: TASK-9"))
+    before = path.read_bytes()
+    response = _call_tool(
+        "orchestration_claim_task",
+        {"project": str(repo), "task_id": "TASK-1", "actor": "alex", "expectedVersion": 0},
+    )
+    payload = _tool_payload(response)
+    assert payload["queueCategory"] == "blocked_by_dependencies"
+    assert payload["version"] == 0 and payload["eventId"] is None
+    assert payload["conflict"]["details"]["incomplete_dependencies"] == ["TASK-9"]
+    assert path.read_bytes() == before
+
+
+def test_tools_call_detailed_board_is_opt_in(tmp_path):
+    project = str(_repo(tmp_path))
+    assert _tool_properties("task_board")["detailed"]["type"] == "boolean"
+    summary = _tool_payload(_call_tool("task_board", {"project": project}))["To Do"][0]
+    detail = _tool_payload(_call_tool("task_board", {"project": project, "detailed": True}))["To Do"][0]
+    assert "raw_source" not in summary and "queueCategory" not in summary
+    assert detail["raw_source"] == _task_path(Path(project)).read_text()
+    assert detail["queueCategory"] == "eligible" and detail["orchestrationVersion"] == 0
+    assert detail["effectiveStatus"] == "todo"
+
+
 def test_tools_call_orchestration_claim_conflict_reports_current_state(tmp_path):
     repo = _repo(tmp_path)
     first = _call_tool(

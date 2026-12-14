@@ -6,6 +6,7 @@ from typing import Any
 
 import yaml
 
+from backlog_py.core.repository import _detect_newline
 from backlog_py.orchestration.models import (
     OrchestrationIdempotencyConflict,
     OrchestrationRunEvent,
@@ -108,17 +109,18 @@ def append_run_history_entry(
         issue = parsed.issues[0]
         raise RunHistoryParseError(issue.code, issue.message, issue.location)
 
-    rendered = render_run_history_entry(event)
+    newline = _detect_newline(source)
+    rendered = render_run_history_entry(event).replace("\n", newline)
     if SECTION_BEGIN not in source and SECTION_END not in source:
-        separator = "\n" if source.endswith("\n") else "\n\n"
-        return f"{source}{separator}## Run History\n{SECTION_BEGIN}\n{rendered}{SECTION_END}\n"
+        separator = newline if source.endswith("\n") else newline * 2
+        return f"{source}{separator}## Run History{newline}{SECTION_BEGIN}{newline}{rendered}{SECTION_END}{newline}"
 
     source = _apply_retention(source, parsed.events, event)
     insert_at = source.find(SECTION_END)
     prefix = source[:insert_at]
     suffix = source[insert_at:]
     if not prefix.endswith("\n"):
-        prefix = f"{prefix}\n"
+        prefix += newline
     return f"{prefix}{rendered}{suffix}"
 
 
@@ -220,7 +222,7 @@ def _apply_retention(
     for index, (start, end) in enumerate(spans):
         pieces.append(source[cursor:start])
         if index == 0:
-            pieces.append(rendered_marker)
+            pieces.append(rendered_marker.replace("\n", _detect_newline(source)))
         if index >= reserved and index not in dropped_indexes:
             pieces.append(source[start:end])
         cursor = end
@@ -243,7 +245,9 @@ def _entry_spans(source: str) -> list[tuple[int, int]]:
         if entry_end == -1:
             break
         stop = entry_end + len(ENTRY_END)
-        if source.startswith("\n", stop):
+        if source.startswith("\r\n", stop):
+            stop += 2
+        elif source.startswith("\n", stop):
             stop += 1
         spans.append((entry_begin, stop))
         cursor = stop
@@ -417,7 +421,7 @@ def _parse_entry(source: str, index: int) -> tuple[OrchestrationRunEvent | None,
 
 
 def _split_entry(source: str) -> tuple[str, str, RunHistoryParseIssue | None]:
-    lines = source.lstrip("\n").splitlines()
+    lines = source.lstrip("\r\n").splitlines()
     if not lines or lines[0].strip() != "```yaml":
         return (
             "",

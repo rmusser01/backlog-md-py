@@ -4,6 +4,14 @@
 
 ### Changed
 
+- Claims now check dependencies under the project write lock. Missing or
+  unfinished tasks block a new lease. The CLI and MCP report their IDs.
+- The TUI fetches a detailed board in one daemon request per refresh.
+  MCP clients can set `detailed` to `true` on `task_board` to receive the
+  task Markdown, queue category, effective status and orchestration version.
+- The TUI saves project settings in one atomic write. It shares the browser's
+  checks for duplicate statuses, a valid default and statuses in active use.
+- The Python 3.13 CI test job installs the TUI extra and runs the Textual tests.
 - CI now fails when mypy, or a Ruff rule the config ignores, reports a
   different number of problems than `scripts/check_quality_baseline.py`
   records. mypy used to be advisory, so new type errors passed unnoticed.
@@ -55,6 +63,21 @@
 
 ### Fixed
 
+- The TUI saves only the task fields you changed. If another writer changed
+  one of those fields, the dialog stays open so you can copy your draft.
+- Browser edits preserve legacy implementation notes. Checklist clicks now
+  check the task revision so a reordered list cannot target the wrong item.
+- Task lookups and `doctor` recognize IDs that differ only in case or zero
+  padding. Ambiguous task edits list the conflicting files and explain how
+  to renumber one by path.
+- Splitting a task respects the parent's active lease. Releasing a lease
+  on terminal work leaves it terminal. Run history reads and preserves
+  Windows line endings, including when older entries are removed.
+- Document updates reject IDs already assigned to another document.
+- Renumbering and cycle checks recognize scalar and comma-separated
+  dependencies. TUI dependency indicators and navigation match padded IDs.
+- Adding acceptance criteria or Definition of Done items after a removal
+  preserves the remaining item numbers and avoids duplicates.
 - A cached project scan (browser, MCP server, daemon, TUI) no longer re-reads
   every task file about two seconds after any write. A recently written file
   is fingerprinted by its content, and that hash used to drop out of the

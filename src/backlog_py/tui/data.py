@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlparse
@@ -10,7 +10,8 @@ from urllib.parse import urlparse
 from backlog_py.core.decisions import DecisionService
 from backlog_py.core.documents import DocumentService
 from backlog_py.core.models import BacklogConfig, BacklogProject
-from backlog_py.core.repository import MutableRepository, ReadOnlyRepository
+from backlog_py.core.repository import MutableRepository, ReadOnlyRepository, checklist_edit_arguments
+from backlog_py.core.status_settings import validate_status_settings
 from backlog_py.daemon.lifecycle import DaemonNotRunningError, daemon_status
 from backlog_py.runtime.locks import with_project_write_lock
 from backlog_py.runtime.scan_cache import ProjectScanCache
@@ -20,7 +21,7 @@ from backlog_py.storage.config import (
     load_config,
     normalize_definition_of_done_defaults,
     replace_definition_of_done_defaults,
-    set_config_value,
+    set_config_values,
 )
 from backlog_py.tui.models import (
     BoardSnapshot,
@@ -111,9 +112,8 @@ class LocalBoardDataSource:
 
     def update_settings(self, input: SettingsInput) -> SettingsView:
         def mutate() -> SettingsView:
-            settings = _update_project_settings(self.project, input)
-            self.project = _refresh_project_config(self.project)
-            return settings
+            self.project = _update_project_settings(self.project, input)
+            return settings_view_from_config(self.project.config)
 
         return with_project_write_lock(self.project, "tui_config_settings_update", mutate)
 
@@ -158,7 +158,20 @@ class LocalBoardDataSource:
 
     def edit_task(self, task_id: str, input: EditTaskInput) -> TaskView:
         def mutate() -> TaskView:
-            task = MutableRepository(self.project).edit_task(task_id, **_local_edit_arguments(input))
+            task = MutableRepository(self.project).edit_task(
+                task_id,
+                title=input.title,
+                status=input.status,
+                description=input.description,
+                priority=input.priority,
+                clear_priority=input.clear_priority,
+                assignees=input.assignees,
+                labels=input.labels,
+                milestone=input.milestone,
+                clear_milestone=input.clear_milestone,
+                dependencies=input.dependencies,
+                if_unchanged=input.if_unchanged,
+            )
             return task_view_from_record(self.project, task)
 
         return with_project_write_lock(self.project, "tui_task_edit", mutate)
@@ -172,7 +185,8 @@ class LocalBoardDataSource:
 
     def set_checklist_item(self, task_id: str, checklist: str, index: int, *, checked: bool) -> TaskView:
         def mutate() -> TaskView:
-            arguments = _checklist_edit_arguments(checklist, index, checked=checked)
+            _validate_checklist_target(checklist, index)
+            arguments = checklist_edit_arguments(checklist, index, checked=checked)
             task = MutableRepository(self.project).edit_task(task_id, **arguments)
             return task_view_from_record(self.project, task)
 
@@ -236,7 +250,7 @@ class DaemonBoardDataSource:
     def load_board(self) -> BoardSnapshot:
         client = self._client()
         try:
-            board = client.call_tool("task_board", {"project": str(self.project.root)})
+            board = client.call_tool("task_board", {"project": str(self.project.root), "detailed": True})
             if not isinstance(board, Mapping):
                 raise TypeError("Daemon task_board returned a non-mapping payload")
             board_by_status = {str(status): rows for status, rows in board.items()}
@@ -245,16 +259,9 @@ class DaemonBoardDataSource:
                 rows = board_by_status.get(status, [])
                 if not isinstance(rows, list):
                     raise TypeError(f"Daemon task_board column {status!r} is not a list")
-                columns[status] = tuple(
-                    task_view_from_mcp_payload(
-                        self.project,
-                        client.call_tool(
-                            "task_view",
-                            {"project": str(self.project.root), "task_id": _task_id_from_row(row)},
-                        ),
-                    )
-                    for row in rows
-                )
+                if any(not isinstance(row, Mapping) or not isinstance(row.get("raw_source"), str) for row in rows):
+                    raise DaemonReadError("Daemon did not provide task details. Loading the board locally.")
+                columns[status] = tuple(task_view_from_mcp_payload(self.project, row) for row in rows)
             return BoardSnapshot(
                 project_name=self.project.config.project_name,
                 project_root=self.project.root,
@@ -274,9 +281,8 @@ class DaemonBoardDataSource:
 
     def update_settings(self, input: SettingsInput) -> SettingsView:
         def mutate() -> SettingsView:
-            settings = _update_project_settings(self.project, input)
-            self.project = _refresh_project_config(self.project)
-            return settings
+            self.project = _update_project_settings(self.project, input)
+            return settings_view_from_config(self.project.config)
 
         return with_project_write_lock(self.project, "tui_config_settings_update", mutate)
 
@@ -434,11 +440,12 @@ def settings_view_from_config(config: BacklogConfig) -> SettingsView:
     )
 
 
-def _update_project_settings(project: BacklogProject, input: SettingsInput) -> SettingsView:
+def _update_project_settings(project: BacklogProject, input: SettingsInput) -> BacklogProject:
     _validate_settings_input(input)
-    for key, value in _settings_update_values(input):
-        set_config_value(project, key, value)
-    return settings_view_from_config(load_config(project.config_path))
+    current = _refresh_project_config(project)
+    repository = MutableRepository(current, refresh_remote_refs=False)
+    updates = validate_status_settings(current.config, _settings_update_values(input), repository.list_tasks)
+    return replace(current, config=set_config_values(current, updates))
 
 
 def _update_definition_of_done_defaults(
@@ -450,22 +457,22 @@ def _update_definition_of_done_defaults(
     return DefinitionOfDoneDefaultsView(items=tuple(config.definition_of_done or ()))
 
 
-def _settings_update_values(input: SettingsInput) -> tuple[tuple[str, str], ...]:
-    return (
-        ("projectName", input.project_name.strip()),
-        ("defaultAssignee", "" if input.default_assignee is None else input.default_assignee.strip()),
-        ("defaultStatus", input.default_status.strip()),
-        ("dateFormat", input.date_format.strip()),
-        ("includeDatetimeInDates", _bool_text(input.include_datetime_in_dates)),
-        ("defaultPort", str(input.default_port)),
-        ("autoOpenBrowser", _bool_text(input.auto_open_browser)),
-        ("zeroPaddedIds", str(input.zero_padded_ids or 0)),
-        ("autoCommit", _bool_text(input.auto_commit)),
-        ("remoteOperations", _bool_text(input.remote_operations)),
-        ("checkActiveBranches", _bool_text(input.check_active_branches)),
-        ("activeBranchDays", str(input.active_branch_days)),
-        ("statuses", json.dumps([status.strip() for status in input.statuses])),
-    )
+def _settings_update_values(input: SettingsInput) -> dict[str, str]:
+    return {
+        "projectName": input.project_name.strip(),
+        "defaultAssignee": "" if input.default_assignee is None else input.default_assignee.strip(),
+        "defaultStatus": input.default_status.strip(),
+        "dateFormat": input.date_format.strip(),
+        "includeDatetimeInDates": _bool_text(input.include_datetime_in_dates),
+        "defaultPort": str(input.default_port),
+        "autoOpenBrowser": _bool_text(input.auto_open_browser),
+        "zeroPaddedIds": str(input.zero_padded_ids or 0),
+        "autoCommit": _bool_text(input.auto_commit),
+        "remoteOperations": _bool_text(input.remote_operations),
+        "checkActiveBranches": _bool_text(input.check_active_branches),
+        "activeBranchDays": str(input.active_branch_days),
+        "statuses": json.dumps([status.strip() for status in input.statuses]),
+    }
 
 
 def _validate_settings_input(input: SettingsInput) -> None:
@@ -513,12 +520,7 @@ def _require_int(value: object, label: str, *, minimum: int | None = None, maxim
 
 
 def _refresh_project_config(project: BacklogProject) -> BacklogProject:
-    return BacklogProject(
-        root=project.root,
-        backlog_dir=project.backlog_dir,
-        config_path=project.config_path,
-        config=load_config(project.config_path),
-    )
+    return replace(project, config=load_config(project.config_path))
 
 
 def _bool_text(value: bool) -> str:
@@ -559,15 +561,6 @@ def _tool_content_text(content: object) -> str | None:
     return text if isinstance(text, str) else None
 
 
-def _task_id_from_row(row: object) -> str:
-    if not isinstance(row, Mapping):
-        raise TypeError("Daemon task_board row is not a mapping")
-    task_id = row.get("id")
-    if not isinstance(task_id, str) or not task_id.strip():
-        raise TypeError("Daemon task_board row is missing task id")
-    return task_id
-
-
 def _ordered_board_statuses(project: BacklogProject, board: Mapping[str, object]) -> tuple[str, ...]:
     configured = project.config.statuses
     if configured is None:
@@ -584,13 +577,6 @@ def _validate_loopback_http_endpoint(endpoint: str) -> None:
         raise ValueError("Daemon TUI access requires a loopback HTTP endpoint")
 
 
-def _checklist_edit_arguments(checklist: str, index: int, *, checked: bool) -> dict[str, list[int]]:
-    _validate_checklist_target(checklist, index)
-    if checklist == "AC":
-        return {"check_ac" if checked else "uncheck_ac": [index]}
-    return {"check_dod" if checked else "uncheck_dod": [index]}
-
-
 def _daemon_checklist_edit_arguments(checklist: str, index: int, *, checked: bool) -> dict[str, list[int]]:
     _validate_checklist_target(checklist, index)
     if checklist == "AC":
@@ -598,35 +584,17 @@ def _daemon_checklist_edit_arguments(checklist: str, index: int, *, checked: boo
     return {"checkDod" if checked else "uncheckDod": [index]}
 
 
-def _local_edit_arguments(input: EditTaskInput) -> dict[str, object]:
-    arguments: dict[str, object] = {
+def _daemon_edit_arguments(input: EditTaskInput) -> dict[str, object]:
+    fields = {
         "title": input.title,
         "status": input.status,
         "description": input.description,
         "assignees": input.assignees,
         "labels": input.labels,
         "dependencies": input.dependencies,
+        "ifUnchanged": input.if_unchanged,
     }
-    if input.clear_priority:
-        arguments["clear_priority"] = True
-    elif input.priority is not None:
-        arguments["priority"] = input.priority
-    if input.clear_milestone:
-        arguments["clear_milestone"] = True
-    elif input.milestone is not None:
-        arguments["milestone"] = input.milestone
-    return arguments
-
-
-def _daemon_edit_arguments(input: EditTaskInput) -> dict[str, object]:
-    arguments: dict[str, object] = {
-        "title": input.title,
-        "status": input.status,
-        "description": input.description,
-        "assignees": list(input.assignees),
-        "labels": list(input.labels),
-        "dependencies": list(input.dependencies),
-    }
+    arguments: dict[str, object] = {name: value for name, value in fields.items() if value is not None}
     if input.clear_priority:
         arguments["clearPriority"] = True
     elif input.priority is not None:

@@ -156,6 +156,16 @@ async def test_update_dialog_edits_selected_task_metadata():
                 milestone=None,
                 clear_milestone=True,
                 dependencies=("TASK-2",),
+                if_unchanged={
+                    "title": "Editable",
+                    "status": "To Do",
+                    "description": "Current description",
+                    "priority": "high",
+                    "assignees": ["alice"],
+                    "labels": ["old"],
+                    "milestone": "Release 1",
+                    "dependencies": [],
+                },
             ),
         )
     ]
@@ -1248,11 +1258,13 @@ async def test_board_shows_a_loading_placeholder_until_the_first_snapshot():
     app = BacklogTuiApp(project=_project(), data_source=source)
 
     async with app.run_test(size=(100, 30)) as pilot:
-        await pilot.pause()
-        assert len(app.query("#board-loading")) == 1, "nothing tells the user the board is loading"
+        try:
+            await pilot.pause()
+            assert len(app.query("#board-loading")) == 1, "nothing tells the user the board is loading"
+        finally:
+            source.gate.set()
 
-        source.gate.set()
-        await pilot.pause()
+        await app.workers.wait_for_complete()
         await pilot.pause()
 
         assert len(app.query("#board-loading")) == 0, "the placeholder outlived the load"
@@ -1267,12 +1279,16 @@ async def test_the_loading_placeholder_is_actually_visible():
     draws nothing at all -- which is exactly what the first two attempts at this
     did, while passing every test that only checked the widget existed.
     """
-    app = BacklogTuiApp(project=_project(), data_source=_MutableSource(_snapshot()))
+    source = _BlockingSource(_snapshot())
+    app = BacklogTuiApp(project=_project(), data_source=source)
 
-    async with app.run_test(size=(100, 30)):
-        placeholder = app.query("#board-loading").first()
-
-        assert placeholder.visible
-        assert placeholder.size.width > 0 and placeholder.size.height > 0, (
-            f"the placeholder occupies no space: {placeholder.size}"
-        )
+    async with app.run_test(size=(100, 30)) as pilot:
+        try:
+            await pilot.pause()
+            placeholder = app.query("#board-loading").first()
+            assert placeholder.visible
+            assert placeholder.size.width > 0 and placeholder.size.height > 0, (
+                f"the placeholder occupies no space: {placeholder.size}"
+            )
+        finally:
+            source.gate.set()

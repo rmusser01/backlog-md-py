@@ -146,6 +146,19 @@ def test_ci_runs_ruff_and_the_quality_baselines_as_blocking_gates():
     assert "continue-on-error" not in workflow["jobs"]["lint"]
 
 
+def test_ci_runs_full_suite_with_the_tui_extra():
+    jobs = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())["jobs"]
+    tests = jobs["tests"]
+    matrix = tests["strategy"]["matrix"]
+    assert any(
+        row["python-version"] in matrix["python-version"] and row["extras"] == "dev,tui"
+        for row in matrix.get("include", [])
+    )
+    commands = [step.get("run", "") for step in tests["steps"]]
+    assert any("matrix.extras" in command and "pip install" in command for command in commands)
+    assert any("python -m pytest tests" in command for command in commands)
+
+
 def test_ruff_lint_configuration_has_no_stale_per_file_ignores():
     """Every per-file ignore must correspond to a violation that still exists.
 

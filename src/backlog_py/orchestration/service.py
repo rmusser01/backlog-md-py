@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from backlog_py.core.ids import ids_equivalent, parse_dependency_ids
 from backlog_py.core.models import BacklogProject, ParsedTaskMarkdown
 from backlog_py.core.repository import MutableRepository, ReadOnlyRepository, TaskMutationError, TaskRecord
 from backlog_py.markdown.task_parser import parse_task_markdown
@@ -48,7 +49,7 @@ from backlog_py.orchestration.models import (
     validate_orchestration,
 )
 from backlog_py.orchestration.policy import load_orchestration_policy
-from backlog_py.orchestration.reports import queue_report
+from backlog_py.orchestration.reports import incomplete_dependencies, is_terminal_status, queue_report
 from backlog_py.runtime.locks import with_project_write_lock
 
 
@@ -219,7 +220,7 @@ class OrchestrationService:
 
     def _record_run_locked(self, request: OrchestrationRecordRunRequest) -> OrchestrationMutationResult:
         repository = MutableRepository(self.project, refresh_remote_refs=False)
-        task = repository.get_task(request.task_id)
+        task = repository.get_task_for_write(request.task_id)
         policy = load_orchestration_policy(self.project)
         parsed_history = parse_run_history(task.raw_source)
         if parsed_history.issues:
@@ -328,7 +329,7 @@ class OrchestrationService:
 
     def _split_task_locked(self, request: TaskSplitRequest) -> TaskSplitResult:
         repository = MutableRepository(self.project, refresh_remote_refs=False)
-        task = repository.get_task(request.task_id)
+        task = repository.get_task_for_write(request.task_id)
         policy = load_orchestration_policy(self.project)
         parsed_history = parse_run_history(task.raw_source)
         if parsed_history.issues:
@@ -369,6 +370,7 @@ class OrchestrationService:
             )
 
         _validate_current_orchestration(task, policy)
+        _require_lease_owner(task, state, current_version, resolve_orchestration_actor(request.actor), self._now())
         if request.transition_to_status and not policy.can_transition(current_status, request.transition_to_status):
             raise OrchestrationTransitionError(
                 "Orchestration split transition is not allowed",
@@ -378,7 +380,7 @@ class OrchestrationService:
                     "to_status": request.transition_to_status,
                 },
             )
-        parent_dependencies = _task_dependency_ids(task)
+        parent_dependencies = parse_dependency_ids(task.parsed.frontmatter.get("dependencies"))
         _reject_split_dependency_cycle(task.id, parent_dependencies, request)
 
         try:
@@ -518,6 +520,8 @@ class OrchestrationService:
         )
 
     def _claim_task_locked(self, request: OrchestrationClaimTaskRequest) -> OrchestrationMutationResult:
+        repository = MutableRepository(self.project, refresh_remote_refs=False)
+
         def build(
             task: TaskRecord,
             state: Any,
@@ -583,9 +587,23 @@ class OrchestrationService:
                         "to_status": claim_status,
                     },
                 )
+            # The task we change must be local. Its prerequisites use the same
+            # visible branches as the queue, without fetching under the write lock.
+            dependencies = (
+                ReadOnlyRepository(self.project, refresh_remote_refs=False)
+                if self.project.config.check_active_branches
+                else repository
+            )
+            blocked = incomplete_dependencies(task, dependencies, policy)
+            if blocked:
+                raise OrchestrationTransitionError(
+                    "Complete the task's dependencies before claiming it",
+                    details={"task_id": task.id, "incomplete_dependencies": blocked},
+                )
 
         return self._workflow_mutation_locked(
             request.task_id,
+            repository=repository,
             expected_version=request.expected_version,
             build=build,
             validate=validate,
@@ -605,9 +623,10 @@ class OrchestrationService:
             next_orchestration = dict(current_orchestration)
             next_orchestration.pop("lease_owner", None)
             next_orchestration.pop("lease_expires_at", None)
-            # Return the task to a claimable status so releasing it puts it back
-            # in the work queue instead of stranding it in a non-claimable state.
-            release_status = policy.first_claimable_status()
+            # Return unfinished work to the queue without reopening terminal tasks.
+            release_status = (
+                None if is_terminal_status(task, current_status, policy) else policy.first_claimable_status()
+            )
             to_status = release_status if release_status is not None else current_status
             if release_status is not None:
                 next_orchestration["status_key"] = release_status
@@ -696,9 +715,10 @@ class OrchestrationService:
         expected_version: int,
         build: Callable[[TaskRecord, Any, int, OrchestrationPolicy], tuple[OrchestrationRunEvent, dict[str, Any]]],
         validate: Callable[[TaskRecord, Any, int, OrchestrationPolicy], None] | None = None,
+        repository: MutableRepository | None = None,
     ) -> OrchestrationMutationResult:
-        repository = MutableRepository(self.project, refresh_remote_refs=False)
-        task = repository.get_task(task_id)
+        repository = repository or MutableRepository(self.project, refresh_remote_refs=False)
+        task = repository.get_task_for_write(task_id)
         policy = load_orchestration_policy(self.project)
         parsed_history = parse_run_history(task.raw_source)
         if parsed_history.issues:
@@ -882,13 +902,6 @@ def _split_result_details(mode: str, created_task_ids: Sequence[str], parent_eve
     }
 
 
-def _task_dependency_ids(task: TaskRecord) -> list[str]:
-    raw_dependencies = task.parsed.frontmatter.get("dependencies")
-    if not isinstance(raw_dependencies, Sequence) or isinstance(raw_dependencies, (str, bytes, bytearray)):
-        return []
-    return [str(dependency) for dependency in raw_dependencies]
-
-
 def _reject_split_dependency_cycle(
     parent_task_id: str,
     parent_dependencies: Sequence[str],
@@ -896,8 +909,7 @@ def _reject_split_dependency_cycle(
 ) -> None:
     if not request.inherit_dependencies:
         return
-    normalized_parent_id = parent_task_id.casefold()
-    if any(dependency.casefold() == normalized_parent_id for dependency in parent_dependencies):
+    if any(ids_equivalent(dependency, parent_task_id) for dependency in parent_dependencies):
         raise TaskSplitError(
             "Cannot inherit circular parent dependencies",
             details={"task_id": parent_task_id, "dependency_ids": list(parent_dependencies)},
