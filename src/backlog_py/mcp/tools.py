@@ -134,13 +134,29 @@ def task_list(
     return [_task_summary(project, task) for task in tasks[:limit_value]]
 
 
-def task_board(project: BacklogProject) -> dict[str, list[dict[str, Any]]]:
-    """Return the task board grouped by configured project statuses."""
+def task_board(project: BacklogProject, *, detailed: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """Return board rows, optionally including details from the same repository scan."""
+    if not isinstance(detailed, bool):
+        raise McpArgumentError("detailed must be a boolean")
     repository = read_repository(project)
-    return {
-        status: [_task_summary(project, task) for task in tasks]
-        for status, tasks in repository.board().items()
-    }
+    board = repository.board()
+    if not detailed:
+        return {status: [_task_summary(project, task) for task in tasks] for status, tasks in board.items()}
+
+    report = OrchestrationService(project).queue(repository=repository)
+    by_id = {item.task_id: item for item in report.items}
+
+    def detailed_row(task: TaskRecord) -> dict[str, Any]:
+        row = _task_detail(project, task)
+        item = by_id[task.id]
+        row.update(
+            queueCategory=item.category,
+            effectiveStatus=item.effective_status,
+            orchestrationVersion=item.version,
+        )
+        return row
+
+    return {status: [detailed_row(task) for task in tasks] for status, tasks in board.items()}
 
 
 def task_view(

@@ -239,7 +239,8 @@ def _task_view_from_record(
 
 
 def task_view_from_mcp_payload(project: BacklogProject, payload: Mapping[str, object]) -> TaskView:
-    raw_source = _optional_string(payload.get("raw_source"))
+    source = payload.get("raw_source")
+    raw_source = source if isinstance(source, str) else None
     parsed = parse_task_markdown(raw_source) if raw_source is not None else None
     frontmatter = {} if parsed is None else parsed.frontmatter
 

@@ -134,6 +134,17 @@ def test_orchestration_record_run_malformed_task_reports_actionable_error(tmp_pa
     assert "fix" in result.output.lower()
 
 
+def test_orchestration_claim_identifies_incomplete_dependencies(tmp_path):
+    repo = _repo(tmp_path)
+    path = _task_path(repo)
+    path.write_text(path.read_text().replace("id: TASK-1", "id: TASK-1\ndependencies: [TASK-9]"))
+    before = path.read_bytes()
+    result = _invoke(repo, "orchestration", "claim", "TASK-1", "--actor", "alex", "--expected-version", "0")
+    assert result.exit_code != 0
+    assert "TASK-9" in result.output
+    assert path.read_bytes() == before
+
+
 def test_orchestration_claim_json_claims_task(tmp_path):
     repo = _repo(tmp_path)
 

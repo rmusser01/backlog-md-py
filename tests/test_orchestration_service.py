@@ -333,6 +333,31 @@ def test_claim_task_creates_inprogress_lease_from_missing_version(tmp_path):
     assert result.event == history.events[0]
 
 
+def test_claim_checks_dependencies_under_lock_and_honors_replays(tmp_path):
+    repo = _repo(tmp_path)
+    tasks = repo / "backlog" / "tasks"
+    _write_task(tasks, "TASK-002", "Build")
+    _write_task(repo / "backlog" / "completed", "TASK-3", "Test")
+    repository = MutableRepository.from_path(repo)
+    repository.replace_task_frontmatter_values("TASK-1", {"dependencies": "TASK-2, TASK-3, TASK-4"})
+    service = _service(repo)
+    before = _task_path(repo).read_bytes()
+    with pytest.raises(OrchestrationVersionConflict):
+        service.claim_task("TASK-1", actor="alex", expected_version=1)
+    with pytest.raises(OrchestrationTransitionError) as error:
+        service.claim_task("TASK-1", actor="alex", expected_version=0)
+    assert error.value.details["incomplete_dependencies"] == ["TASK-2", "TASK-4"]
+    assert _task_path(repo).read_bytes() == before
+
+    repository.edit_task("TASK-002", status="Done")
+    _write_task(tasks, "TASK-4", "Deploy", status="Done")
+    claimed = service.claim_task("TASK-1", actor="alex", expected_version=0, idempotency_key="lease")
+    assert claimed.version == 1
+    repository.edit_task("TASK-002", status="To Do")
+    replay = service.claim_task("TASK-1", actor="alex", expected_version=0, idempotency_key="lease")
+    assert replay.idempotent_replay
+
+
 def test_claim_task_stale_expected_version_raises(tmp_path):
     repo = _repo(tmp_path)
     before = _task_source(repo)

@@ -34,7 +34,9 @@ def list_eligible_tasks(
         and not is_terminal_status(task, status_key, active_policy)
         and not validate_orchestration(task, active_policy)
         and not _has_active_lease(task, current_time)
-        and _dependencies_complete(task, complete_keys)
+        and not _incomplete_dependency_ids(
+            parse_dependency_ids(task.parsed.frontmatter.get("dependencies")), complete_keys
+        )
     ]
 
 
@@ -155,7 +157,7 @@ def _categorize_task(
         category = "claimed"
     elif _has_stale_lease(task, now):
         category = "stale_claim"
-    elif policy.is_claimable(status_key) and not _dependencies_complete(task, complete_keys):
+    elif policy.is_claimable(status_key) and _incomplete_dependency_ids(dependency_ids, complete_keys):
         category = "blocked_by_dependencies"
     elif policy.is_claimable(status_key):
         category = "eligible"
@@ -219,9 +221,19 @@ def _run_history_validation_issues(task: TaskRecord) -> list[ValidationIssue]:
     ]
 
 
-def _dependencies_complete(task: TaskRecord, complete_keys: set[str]) -> bool:
+def incomplete_dependencies(
+    task: TaskRecord, repository: ReadOnlyRepository, policy: OrchestrationPolicy
+) -> list[str]:
+    """Resolve prerequisites for a single claim using the queue's completion rules."""
     dependencies = parse_dependency_ids(task.parsed.frontmatter.get("dependencies"))
-    return all(reference_key(dependency) in complete_keys for dependency in dependencies if dependency.strip())
+    if not dependencies:
+        return []
+    complete_keys = _complete_task_keys(repository.list_tasks(), repository.list_completed_tasks(), policy)
+    return _incomplete_dependency_ids(dependencies, complete_keys)
+
+
+def _incomplete_dependency_ids(dependencies: Sequence[str], complete_keys: set[str]) -> list[str]:
+    return [dependency for dependency in dependencies if reference_key(dependency) not in complete_keys]
 
 
 def _has_active_lease(task: TaskRecord, now: datetime) -> bool:

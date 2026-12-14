@@ -1486,7 +1486,7 @@ def orchestration_claim_command(
     as_json: bool,
     plain: bool,
 ) -> None:
-    """Claim a task for orchestration work."""
+    """Claim a task once all its dependencies are complete."""
     project = _project(ctx)
     try:
         result = OrchestrationService(project).claim_task(

@@ -4,6 +4,14 @@
 
 ### Changed
 
+- Claims now check dependencies under the project write lock. Missing or
+  unfinished tasks block a new lease. The CLI and MCP report their IDs.
+- The TUI fetches a detailed board in one daemon request per refresh.
+  MCP clients can set `detailed` to `true` on `task_board` to receive the
+  task Markdown, queue category, effective status and orchestration version.
+- The TUI saves project settings in one atomic write. It shares the browser's
+  checks for duplicate statuses, a valid default and statuses in active use.
+- The Python 3.13 CI test job installs the TUI extra and runs the Textual tests.
 - CI now fails when mypy, or a Ruff rule the config ignores, reports a
   different number of problems than `scripts/check_quality_baseline.py`
   records. mypy used to be advisory, so new type errors passed unnoticed.

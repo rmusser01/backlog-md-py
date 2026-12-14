@@ -179,6 +179,14 @@ The equivalent MCP tools are `orchestration_status`, `orchestration_queue`,
 - `terminal`: completed orchestration work.
 - `invalid`: malformed orchestration metadata or malformed run history.
 
+Each new claim checks the task's dependencies again under the project write
+lock. A dependency counts as complete when it is in the completed directory,
+has a completed board status, or has reached a terminal orchestration state.
+Missing and unfinished dependencies block the claim. The CLI lists their IDs
+and MCP returns them in `conflict.details.incomplete_dependencies`. A failed
+claim leaves the lease, version and run history unchanged. A retry matching a
+previously successful idempotency key still returns the original event.
+
 Use mutation commands with the latest `orchestration.version` from the queue
 payload. Supply an idempotency key when retrying client-side operations:
 
@@ -250,6 +258,16 @@ Definition of Done defaults, one item per line, and `ctrl+s` to save that
 multiline dialog. It opportunistically uses an
 already-healthy singleton daemon, but it never starts one. When the filter input
 is focused, `escape` clears it and returns focus to the board.
+
+Each daemon refresh uses one `task_board` request with `detailed` set to
+`true`. This adds `raw_source`, `queueCategory`, `effectiveStatus`, and
+`orchestrationVersion` to each row. The default response remains a summary.
+If the daemon cannot supply the details, the TUI falls back to local reads.
+
+Saving settings with `c` validates the full change and writes the config
+once. Status names must be unique after Unicode normalization and case
+folding. The default must appear in the list. Move active tasks to another
+status before removing a status they use.
 
 The `u` dialog saves only fields you changed. If someone else changed the
 same field, the dialog keeps your draft. Copy the text you want to keep,

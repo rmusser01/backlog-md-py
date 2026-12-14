@@ -11,7 +11,6 @@ import os
 import re
 import socket
 import threading
-import unicodedata
 import webbrowser
 from dataclasses import dataclass, replace
 from html import escape
@@ -19,7 +18,7 @@ from http import HTTPStatus
 from importlib.resources import files
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable, Mapping, Sequence, TypedDict
+from typing import Mapping, Sequence, TypedDict
 from urllib.parse import parse_qs, unquote, urlparse
 
 from loguru import logger
@@ -45,6 +44,7 @@ from backlog_py.core.repository import (
     checklist_edit_arguments,
     normalize_ordinal_value,
 )
+from backlog_py.core.status_settings import StatusSettingsConflict, status_key, validate_status_settings
 from backlog_py.markdown.task_parser import _parse_checklist_items
 from backlog_py.orchestration import (
     OrchestrationQueueItem,
@@ -629,7 +629,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
             if value is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Query parameter value is required"})
                 return
-            self._send_json(HTTPStatus.OK, {"key": _status_key(value)})
+            self._send_json(HTTPStatus.OK, {"key": status_key(value)})
             return
         if path == "/api/settings/dod-defaults":
             self._send_json(
@@ -777,7 +777,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 def update_project() -> BacklogProject:
                     project = self.server.project
                     project = replace(project, config=load_config(project.config_path))
-                    validated_settings = _validate_status_settings(project.config, settings, self._local_tasks)
+                    validated_settings = validate_status_settings(project.config, settings, self._local_tasks)
                     config = set_config_values(project, validated_settings)
                     updated_project = replace(project, config=config)
                     self.server.project = updated_project
@@ -788,7 +788,7 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                     "browser_config_settings_update",
                     update_project,
                 )
-            except _BrowserConflictError as exc:
+            except StatusSettingsConflict as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
             except (json.JSONDecodeError, ValueError) as exc:
@@ -2799,19 +2799,15 @@ def _config_settings_payload(
         "defaultAssignee": config.default_assignee,
         "defaultPort": config.default_port,
         "defaultStatus": config.default_status,
-        "defaultStatusKey": _status_key(config.default_status),
+        "defaultStatusKey": status_key(config.default_status),
         "includeDatetimeInDates": config.include_datetime_in_dates,
         "projectName": config.project_name,
         "remoteOperations": config.remote_operations,
         "statusRows": status_rows,
-        "statusKeys": [_status_key(str(row["name"])) for row in status_rows],
+        "statusKeys": [status_key(str(row["name"])) for row in status_rows],
         "statuses": list(config.statuses or []),
         "zeroPaddedIds": config.zero_padded_ids,
     }
-
-
-def _status_key(status: str) -> str:
-    return unicodedata.normalize("NFC", status).casefold()
 
 
 def _status_rows(config: BacklogConfig, tasks: Sequence[TaskRecord]) -> list[dict[str, object]]:
@@ -2820,67 +2816,20 @@ def _status_rows(config: BacklogConfig, tasks: Sequence[TaskRecord]) -> list[dic
         statuses = []
         seen_statuses: set[str] = set()
         for task in tasks:
-            key = _status_key(task.status)
+            key = status_key(task.status)
             if key not in seen_statuses:
                 seen_statuses.add(key)
                 statuses.append(task.status)
 
-    default_key = _status_key(config.default_status)
-    if default_key not in {_status_key(status) for status in statuses}:
+    default_key = status_key(config.default_status)
+    if default_key not in {status_key(status) for status in statuses}:
         statuses.append(config.default_status)
 
     counts: dict[str, int] = {}
     for task in tasks:
-        key = _status_key(task.status)
+        key = status_key(task.status)
         counts[key] = counts.get(key, 0) + 1
-    return [{"name": status, "taskCount": counts.get(_status_key(status), 0)} for status in statuses]
-
-
-def _validate_status_settings(
-    current: BacklogConfig,
-    updates: Mapping[str, str],
-    local_tasks: Callable[[], Sequence[TaskRecord]],
-) -> dict[str, str]:
-    if "statuses" not in updates and "defaultStatus" not in updates:
-        return dict(updates)
-
-    validated = dict(updates)
-    default = updates.get("defaultStatus", current.default_status)
-    if "statuses" in updates:
-        statuses = json.loads(updates["statuses"])
-        if not isinstance(statuses, list) or not all(isinstance(status, str) for status in statuses):
-            raise ValueError("Request body setting statuses must be a list of strings")
-        status_by_key: dict[str, str] = {}
-        for status in statuses:
-            key = _status_key(status)
-            if key in status_by_key:
-                raise ValueError("Request body setting statuses must be case-insensitively unique")
-            status_by_key[key] = status
-
-        canonical_default = status_by_key.get(_status_key(default))
-        if canonical_default is None:
-            raise _BrowserConflictError(f'Default status "{default}" must be included in statuses')
-        if "defaultStatus" in updates or canonical_default != current.default_status:
-            validated["defaultStatus"] = canonical_default
-
-        tasks = local_tasks()
-        prior_statuses = current.statuses or [*(task.status for task in tasks), current.default_status]
-        prior_status_keys = {_status_key(status) for status in prior_statuses}
-        for task in tasks:
-            task_status_key = _status_key(task.status)
-            if task_status_key in prior_status_keys and task_status_key not in status_by_key:
-                raise _BrowserConflictError(f'Status "{task.status}" is still used by active task {task.id}')
-        return validated
-
-    configured_by_key: dict[str, str] = {}
-    for status in current.statuses or []:
-        configured_by_key.setdefault(_status_key(status), status)
-    if configured_by_key:
-        canonical_default = configured_by_key.get(_status_key(default))
-        if canonical_default is None:
-            raise _BrowserConflictError(f'Default status "{default}" must be included in statuses')
-        validated["defaultStatus"] = canonical_default
-    return validated
+    return [{"name": status, "taskCount": counts.get(status_key(status), 0)} for status in statuses]
 
 
 def _config_settings_from_payload(payload: object) -> dict[str, str]:

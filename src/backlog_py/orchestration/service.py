@@ -49,7 +49,7 @@ from backlog_py.orchestration.models import (
     validate_orchestration,
 )
 from backlog_py.orchestration.policy import load_orchestration_policy
-from backlog_py.orchestration.reports import is_terminal_status, queue_report
+from backlog_py.orchestration.reports import incomplete_dependencies, is_terminal_status, queue_report
 from backlog_py.runtime.locks import with_project_write_lock
 
 
@@ -520,6 +520,8 @@ class OrchestrationService:
         )
 
     def _claim_task_locked(self, request: OrchestrationClaimTaskRequest) -> OrchestrationMutationResult:
+        repository = MutableRepository(self.project, refresh_remote_refs=False)
+
         def build(
             task: TaskRecord,
             state: Any,
@@ -585,9 +587,23 @@ class OrchestrationService:
                         "to_status": claim_status,
                     },
                 )
+            # The task we change must be local. Its prerequisites use the same
+            # visible branches as the queue, without fetching under the write lock.
+            dependencies = (
+                ReadOnlyRepository(self.project, refresh_remote_refs=False)
+                if self.project.config.check_active_branches
+                else repository
+            )
+            blocked = incomplete_dependencies(task, dependencies, policy)
+            if blocked:
+                raise OrchestrationTransitionError(
+                    "Complete the task's dependencies before claiming it",
+                    details={"task_id": task.id, "incomplete_dependencies": blocked},
+                )
 
         return self._workflow_mutation_locked(
             request.task_id,
+            repository=repository,
             expected_version=request.expected_version,
             build=build,
             validate=validate,
@@ -699,8 +715,9 @@ class OrchestrationService:
         expected_version: int,
         build: Callable[[TaskRecord, Any, int, OrchestrationPolicy], tuple[OrchestrationRunEvent, dict[str, Any]]],
         validate: Callable[[TaskRecord, Any, int, OrchestrationPolicy], None] | None = None,
+        repository: MutableRepository | None = None,
     ) -> OrchestrationMutationResult:
-        repository = MutableRepository(self.project, refresh_remote_refs=False)
+        repository = repository or MutableRepository(self.project, refresh_remote_refs=False)
         task = repository.get_task_for_write(task_id)
         policy = load_orchestration_policy(self.project)
         parsed_history = parse_run_history(task.raw_source)

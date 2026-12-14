@@ -290,7 +290,20 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         ),
         tool_registry.project_status,
     ),
-    ToolDefinition("task_board", "Return tasks grouped by board status.", _project_schema(), tool_registry.task_board),
+    ToolDefinition(
+        "task_board",
+        "Return tasks grouped by board status.",
+        _project_schema(
+            {
+                "detailed": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include each task's Markdown, queue category, effective status and version.",
+                }
+            }
+        ),
+        tool_registry.task_board,
+    ),
     ToolDefinition(
         "task_list",
         "List tasks in a Backlog.md project.",
@@ -546,7 +559,7 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "orchestration_claim_task",
-        "Claim a task for orchestration work.",
+        "Claim a task once all its dependencies are complete.",
         _orchestration_workflow_mutation_schema(claim=True),
         tool_registry.orchestration_claim_task,
     ),
