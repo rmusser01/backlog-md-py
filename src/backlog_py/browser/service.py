@@ -37,10 +37,12 @@ from backlog_py.core.milestones import (
 )
 from backlog_py.core.models import BacklogConfig, BacklogProject
 from backlog_py.core.repository import (
+    ChecklistEdit,
     MutableRepository,
     ReadOnlyRepository,
     TaskMutationError,
     TaskRecord,
+    checklist_edit_arguments,
     normalize_ordinal_value,
 )
 from backlog_py.markdown.task_parser import _parse_checklist_items
@@ -979,19 +981,15 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
                 return
             try:
-                payload = _require_json_object(self._read_json_body())
-                edit_kwargs = _task_edit_kwargs_from_payload(payload)
-                revision = _required_string_field(payload, "revision") if "revision" in payload else None
+                edit_payload = _require_json_object(self._read_json_body())
+                edit_kwargs = _task_edit_kwargs_from_payload(edit_payload)
 
                 def edit_task() -> TaskRecord:
                     repository = _mutable_browser_task_repository(
                         self.server.project, edit_task_id, self.server.scan_cache
                     )
                     current = repository.get_task(edit_task_id)
-                    if revision is not None and revision != _task_revision(current):
-                        raise _BrowserConflictError(
-                            "This task changed while you were editing. Reopen it to see the latest version."
-                        )
+                    _check_task_revision(current, edit_payload)
                     if "acceptance_criteria" in edit_kwargs:
                         _retain_acceptance_checks(current, edit_kwargs)
                     return repository.edit_task(edit_task_id, **edit_kwargs)
@@ -1026,12 +1024,14 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
                 return
             try:
-                checklist_kwargs = _task_checklist_kwargs_from_payload(self._read_json_body())
+                payload = _require_json_object(self._read_json_body())
+                checklist_kwargs = _task_checklist_kwargs_from_payload(payload)
 
                 def edit_task_checklist() -> TaskRecord:
                     repository = _mutable_browser_task_repository(
                         self.server.project, checklist_task_id, self.server.scan_cache
                     )
+                    _check_task_revision(repository.get_task(checklist_task_id), payload)
                     return repository.edit_task(checklist_task_id, **checklist_kwargs)
 
                 task = with_project_write_lock(
@@ -1039,6 +1039,9 @@ class _BrowserHttpHandler(BaseHTTPRequestHandler):
                     "browser_task_checklist",
                     edit_task_checklist,
                 )
+            except _BrowserConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
             except KeyError:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Task not found: {checklist_task_id}"})
                 return
@@ -1940,6 +1943,13 @@ def _task_revision(task: TaskRecord) -> str:
     return hashlib.sha256(os.fsencode(task.path) + b"\0" + task.raw_source.encode("utf-8")).hexdigest()
 
 
+def _check_task_revision(task: TaskRecord, payload: dict[object, object]) -> None:
+    if "revision" in payload and _required_string_field(payload, "revision") != _task_revision(task):
+        raise _BrowserConflictError(
+            "This task changed while you were editing. Reopen it to see the latest version."
+        )
+
+
 def _task_record_is_mutable(
     task: TaskRecord,
     local_task_signatures: set[tuple[str, Path, str]],
@@ -2048,8 +2058,8 @@ def _task_detail_payload(
         repository=repository,
     )
     description = task.description_or_legacy_body
-    implementation_notes = _section_content(task, "IMPLEMENTATION_NOTES")
-    final_summary = _section_content(task, "FINAL_SUMMARY")
+    implementation_notes = task.section_content("IMPLEMENTATION_NOTES")
+    final_summary = task.section_content("FINAL_SUMMARY")
     run_history = parse_run_history(task.raw_source)
     payload.update(
         {
@@ -2081,11 +2091,6 @@ def _checklist_payload(task: TaskRecord, marker: str) -> list[dict[str, object]]
         }
         for item in task.parsed.checklists.get(marker, [])
     ]
-
-
-def _section_content(task: TaskRecord, section_name: str) -> str:
-    section = task.parsed.sections.get(section_name)
-    return "" if section is None else section.content.strip()
 
 
 def _markdown_to_html(text: str) -> str:
@@ -2680,32 +2685,41 @@ def _task_create_kwargs_from_payload(payload: object) -> dict[str, object]:
     return create_kwargs
 
 
-def _task_edit_kwargs_from_payload(payload: object) -> dict[str, object]:
-    if not isinstance(payload, dict):
-        raise ValueError("Request body must be a JSON object")
-    edit_kwargs: dict[str, object] = {}
+class _BrowserTaskEdit(ChecklistEdit, total=False):
+    title: str
+    status: str
+    description: str
+    notes: str
+    final_summary: str
+    acceptance_criteria: list[str]
+    assignees: list[str]
+    labels: list[str]
+    priority: str
+    clear_priority: bool
+    milestone: str
+    clear_milestone: bool
+
+
+def _task_edit_kwargs_from_payload(payload: dict[object, object]) -> _BrowserTaskEdit:
+    edit_kwargs: _BrowserTaskEdit = {}
     if "title" in payload:
         edit_kwargs["title"] = _required_string_field(payload, "title")
     if "status" in payload:
         edit_kwargs["status"] = _task_status_from_payload(payload)
-    for payload_key, repository_key in (
-        ("description", "description"),
-        ("implementationNotes", "notes"),
-        ("finalSummary", "final_summary"),
-    ):
-        if payload_key in payload:
-            edit_kwargs[repository_key] = _required_text_field(payload, payload_key)
-    value = _optional_string_list_field(payload, "acceptanceCriteria")
-    if value is not None:
-        edit_kwargs["acceptance_criteria"] = value
-    for payload_key, repository_key in (("assignees", "assignees"), ("labels", "labels")):
-        value = _optional_string_list_field(payload, payload_key)
-        if value is not None:
-            edit_kwargs[repository_key] = value
-    if "priority" in payload:
-        value = _optional_string_field(payload, "priority")
-        if value is not None:
-            edit_kwargs["priority"] = value
+    if "description" in payload:
+        edit_kwargs["description"] = _required_text_field(payload, "description")
+    if "implementationNotes" in payload:
+        edit_kwargs["notes"] = _required_text_field(payload, "implementationNotes")
+    if "finalSummary" in payload:
+        edit_kwargs["final_summary"] = _required_text_field(payload, "finalSummary")
+    if (criteria := _optional_string_list_field(payload, "acceptanceCriteria")) is not None:
+        edit_kwargs["acceptance_criteria"] = criteria
+    if (assignees := _optional_string_list_field(payload, "assignees")) is not None:
+        edit_kwargs["assignees"] = assignees
+    if (labels := _optional_string_list_field(payload, "labels")) is not None:
+        edit_kwargs["labels"] = labels
+    if (priority := _optional_string_field(payload, "priority")) is not None:
+        edit_kwargs["priority"] = priority
     if "clearPriority" in payload:
         clear_priority = payload["clearPriority"]
         if not isinstance(clear_priority, bool):
@@ -2727,7 +2741,7 @@ def _task_edit_kwargs_from_payload(payload: object) -> dict[str, object]:
     return edit_kwargs
 
 
-def _retain_acceptance_checks(task: TaskRecord, edits: dict[str, object]) -> None:
+def _retain_acceptance_checks(task: TaskRecord, edits: _BrowserTaskEdit) -> None:
     criteria = edits.get("acceptance_criteria")
     if not isinstance(criteria, list):
         return
@@ -2750,11 +2764,9 @@ def _retain_acceptance_checks(task: TaskRecord, edits: dict[str, object]) -> Non
         edits["check_ac"] = checked
 
 
-def _task_checklist_kwargs_from_payload(payload: object) -> dict[str, object]:
-    if not isinstance(payload, dict):
-        raise ValueError("Request body must be a JSON object")
+def _task_checklist_kwargs_from_payload(payload: dict[object, object]) -> ChecklistEdit:
     section = payload.get("section")
-    if section not in {"acceptanceCriteria", "definitionOfDone"}:
+    if section not in ("acceptanceCriteria", "definitionOfDone"):
         raise ValueError("Request body field section must be acceptanceCriteria or definitionOfDone")
     index = payload.get("index")
     if isinstance(index, bool) or not isinstance(index, int) or index < 1:
@@ -2762,9 +2774,8 @@ def _task_checklist_kwargs_from_payload(payload: object) -> dict[str, object]:
     checked = payload.get("checked")
     if not isinstance(checked, bool):
         raise ValueError("Request body field checked must be a boolean")
-    if section == "acceptanceCriteria":
-        return {"check_ac" if checked else "uncheck_ac": [index]}
-    return {"check_dod" if checked else "uncheck_dod": [index]}
+    marker = "AC" if section == "acceptanceCriteria" else "DOD"
+    return checklist_edit_arguments(marker, index, checked=checked)
 
 
 def _dod_defaults_items_from_payload(payload: object) -> list[str]:

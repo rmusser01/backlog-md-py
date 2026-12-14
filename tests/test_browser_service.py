@@ -3218,6 +3218,27 @@ def test_browser_board_html_exposes_task_checklist_state_controls(tmp_path):
     assert checklist_submit.count("payload.task.mutable === true") == 2
 
 
+def test_checklist_uses_latest_revision_and_reverts_failed_toggle():
+    result = _run_board_javascript_harness("""
+        const box = {dataset: {checklistSection: "acceptanceCriteria", checklistIndex: "1"}, checked: true};
+        taskDialog.contains = node => node === box;
+        taskDialog.querySelectorAll = selector => selector.includes("checklist-index") ? [box] : [];
+        const sent = [];
+        globalThis.fetch = async (url, options) => {
+          if (!options) return {ok: true, json: async () => ({id: "TASK-1", revision: "first"})};
+          sent.push(JSON.parse(options.body).revision);
+          if (sent.length === 1) return {ok: true, json: async () => ({task: {revision: "second"}})};
+          return {ok: false, json: async () => ({error: "Reopen this task"})};
+        };
+        await openTaskDetails("TASK-1");
+        await submitTaskChecklistState({currentTarget: box});
+        box.checked = false;
+        await submitTaskChecklistState({currentTarget: box});
+        return [sent, box.checked, box.disabled, document.getElementById("task-dialog-checklist-message").textContent];
+    """)
+    assert result == [["first", "second"], True, False, "Reopen this task"]
+
+
 def test_browser_board_html_exposes_dod_defaults_settings_dialog(tmp_path):
     repo = _copy_fixture_repo(tmp_path)
     project = discover_project(Path.cwd(), explicit_cwd=repo)
@@ -6222,6 +6243,8 @@ function fakeElement(tagName) {
   };
 }
 const fakeConfigStatusAddInput = fakeElement("input");
+const fakeTaskDialog = fakeElement("dialog");
+const fakeChecklistMessage = fakeElement("div");
 const fakeConfigStatusAddButton = fakeElement("button");
 const fakeConfigStatusRows = fakeElement("div");
 const fakeDefaultStatus = fakeElement("select");
@@ -6257,6 +6280,8 @@ const document = {
   createElement: (tagName) => fakeElement(tagName),
   getElementById: (id) => ({
     "milestone-message": milestoneStatus,
+    "task-dialog": fakeTaskDialog,
+    "task-dialog-checklist-message": fakeChecklistMessage,
     "config-status-message": configStatus,
     "config-status-add": fakeConfigStatusAddInput,
     "config-status-add-button": fakeConfigStatusAddButton,

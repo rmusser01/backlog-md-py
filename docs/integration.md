@@ -251,6 +251,19 @@ multiline dialog. It opportunistically uses an
 already-healthy singleton daemon, but it never starts one. When the filter input
 is focused, `escape` clears it and returns focus to the board.
 
+The `u` dialog saves only fields you changed. If someone else changed the
+same field, the dialog keeps your draft. Copy the text you want to keep,
+close the dialog, and reopen the task to review the latest version.
+
+MCP clients can request the same check with the optional `ifUnchanged`
+argument to `task_edit`. For example, sending
+`{"taskId":"TASK-1","title":"Package","ifUnchanged":{"title":"Build"}}`
+renames the task only if its title is still `Build`. The check and edit run
+under the same project write lock. A mismatch leaves all fields unchanged.
+Supported keys are `title`, `status`, `description`, `priority`, `milestone`,
+`assignees`, `labels`, and `dependencies`. Use arrays for the last three,
+and `null` for an unset priority or milestone.
+
 ## Python API Use
 
 The current public surface is conservative. Prefer the CLI for subprocess-based

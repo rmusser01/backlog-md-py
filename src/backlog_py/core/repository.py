@@ -8,13 +8,20 @@ from datetime import date, datetime, timezone
 from functools import cached_property
 from math import inf, isfinite
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Iterable, Iterator, Sequence, TypedDict
 
 import yaml
 from loguru import logger
 
 from backlog_py.core.errors import NotFoundError
-from backlog_py.core.ids import format_child_task_id, format_numbered_id, ids_equivalent, numeric_id_key
+from backlog_py.core.ids import (
+    format_child_task_id,
+    format_numbered_id,
+    ids_equivalent,
+    numeric_id_key,
+    parse_dependency_ids,
+    reference_key,
+)
 from backlog_py.core.models import BacklogConfig, BacklogProject, ParsedTaskMarkdown, TaskMarkdownSection
 from backlog_py.core.status_callback import execute_status_callback
 from backlog_py.markdown.task_parser import parse_task_markdown, read_task_frontmatter, salvage_frontmatter_id
@@ -53,7 +60,11 @@ class TaskRecord:
 
     @property
     def description(self) -> str:
-        section = self.parsed.sections.get("DESCRIPTION")
+        return self.section_content("DESCRIPTION")
+
+    def section_content(self, name: str) -> str:
+        """Read the same block an edit would replace, including legacy names."""
+        section = _find_section(self.parsed, name)
         return "" if section is None else section.content.strip()
 
     @property
@@ -239,10 +250,10 @@ class ReadOnlyRepository:
         not retroactively make it unreferenceable.
         """
         records = list(self.list_tasks())
-        seen = {task.id.casefold() for task in records}
+        seen = {reference_key(task.id) for task in records}
         for task in self._lookup_task_records_cached():
-            if task.id.casefold() not in seen:
-                seen.add(task.id.casefold())
+            if reference_key(task.id) not in seen:
+                seen.add(reference_key(task.id))
                 records.append(task)
         return records
 
@@ -263,8 +274,8 @@ class ReadOnlyRepository:
         forms must be refused when either is already on disk — otherwise two files
         claim one id and the original becomes unaddressable.
         """
-        candidate_key = _reference_key(candidate)
-        return any(_reference_key(reserved) == candidate_key for reserved in self._reserved_task_ids())
+        candidate_key = reference_key(candidate)
+        return any(reference_key(reserved) == candidate_key for reserved in self._reserved_task_ids())
 
     def _invalidate_task_cache(self) -> None:
         self._visible_task_records = None
@@ -413,9 +424,9 @@ class ReadOnlyRepository:
         # the project's history: 9 of the 14 seconds a 6,700-task board took.
         versions: dict[str, set[tuple[Path, str]]] = {}
         for task in [*local["tasks"], *local["completed"], *(record.task for record in branch_records)]:
-            versions.setdefault(task.id.casefold(), set()).add((task.path, task.raw_source))
+            versions.setdefault(reference_key(task.id), set()).add((task.path, task.raw_source))
         contested = {
-            bucket: [task for task in tasks if len(versions[task.id.casefold()]) > 1]
+            bucket: [task for task in tasks if len(versions[reference_key(task.id)]) > 1]
             for bucket, tasks in local.items()
         }
         # An uncommitted file is newer than any commit, so it wins its id on git
@@ -423,17 +434,17 @@ class ReadOnlyRepository:
         uncommitted = uncommitted_task_paths(
             self.project, [task.path for tasks in contested.values() for task in tasks]
         ) or set()
-        settled = {task.id.casefold() for tasks in contested.values() for task in tasks if task.path in uncommitted}
+        settled = {reference_key(task.id) for tasks in contested.values() for task in tasks if task.path in uncommitted}
         candidates: list[_VisibleTaskRecord] = []
         for bucket, tasks in local.items():
             # One batched git call per directory instead of three per file.
             timestamps = current_task_snapshot_timestamps(
-                self.project, [task.path for task in contested[bucket] if task.id.casefold() not in settled]
+                self.project, [task.path for task in contested[bucket] if reference_key(task.id) not in settled]
             )
             for task in tasks:
                 if task.path in uncommitted:
                     committed_at = inf
-                elif task.id.casefold() in settled:
+                elif reference_key(task.id) in settled:
                     committed_at = -inf  # loses to the uncommitted file, as any commit time would
                 else:
                     committed_at = timestamps.get(task.path, inf)
@@ -444,7 +455,7 @@ class ReadOnlyRepository:
         # keyed once no matter how many rivals it is compared against.
         selected: dict[str, tuple[_VisibleTaskRecord, float]] = {}
         for candidate in candidates:
-            key = candidate.task.id.casefold()
+            key = reference_key(candidate.task.id)
             candidate_key = _visible_record_key(candidate)
             existing = selected.get(key)
             if existing is None:
@@ -591,6 +602,21 @@ class TaskMutationError(ValueError):
     """Raised when a task mutation request is invalid or unsupported."""
 
 
+class ChecklistEdit(TypedDict, total=False):
+    check_ac: list[int]
+    uncheck_ac: list[int]
+    check_dod: list[int]
+    uncheck_dod: list[int]
+
+
+def checklist_edit_arguments(section: str, index: int, *, checked: bool) -> ChecklistEdit:
+    if section == "AC":
+        return {"check_ac": [index]} if checked else {"uncheck_ac": [index]}
+    if section == "DOD":
+        return {"check_dod": [index]} if checked else {"uncheck_dod": [index]}
+    raise TaskMutationError("Checklist must be AC or DOD")
+
+
 class MutableRepository(ReadOnlyRepository):
     def __init__(self, project: BacklogProject, *, refresh_remote_refs: bool = True) -> None:
         super().__init__(
@@ -603,6 +629,21 @@ class MutableRepository(ReadOnlyRepository):
     @classmethod
     def from_path(cls, cwd: Path) -> "MutableRepository":
         return cls(discover_project(Path.cwd(), explicit_cwd=cwd))
+
+    def get_task_for_write(self, task_id: str) -> TaskRecord:
+        """A write needs one local file, even if the board picked a duplicate winner."""
+        task = self.get_task(task_id)
+        self._require_unique_id(reference_key(task.id))
+        return task
+
+    def _require_unique_id(self, key: str) -> None:
+        carriers = [record for record in self._lookup_task_records_cached() if reference_key(record.id) == key]
+        if len(carriers) > 1:
+            names = ", ".join(self._display_path(record.path) for record in carriers)
+            raise TaskMutationError(
+                f"{carriers[0].id} is on {len(carriers)} files ({names}); "
+                "name the file to renumber, e.g. `task renumber <file> NEW_ID`"
+            )
 
     def create_task(
         self,
@@ -730,14 +771,17 @@ class MutableRepository(ReadOnlyRepository):
         status: str | None = None,
         on_status_change: str | bool | None = None,
         if_status: str | None = None,
+        if_unchanged: dict[str, object] | None = None,
     ) -> TaskRecord:
         if priority is not None and clear_priority:
             raise TaskMutationError("Cannot set and clear priority in one edit")
         if milestone is not None and clear_milestone:
             raise TaskMutationError("Cannot set and clear milestone in one edit")
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         if if_status is not None and task.status != if_status:
             raise TaskMutationError(f"{task.id} is {task.status!r}, not {if_status!r}; nothing was changed")
+        if if_unchanged:
+            _check_edit_fields(task, if_unchanged)
         old_status = task.status
         original_source = task.raw_source
         on_status_change_update = _normalize_on_status_change_update(on_status_change)
@@ -921,7 +965,7 @@ class MutableRepository(ReadOnlyRepository):
         return updated_task
 
     def replace_task_source(self, task_id: str, source: str) -> TaskRecord:
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         safe_current_path = self._safe_task_path(task.path)
         parsed = parse_task_markdown(source)
         parsed_id = str(parsed.frontmatter.get("id") or "")
@@ -932,7 +976,7 @@ class MutableRepository(ReadOnlyRepository):
         return _load_task(safe_current_path)
 
     def replace_task_frontmatter_values(self, task_id: str, updates: dict[str, object]) -> TaskRecord:
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         source = _replace_frontmatter_values(task.raw_source, task.parsed, updates)
         return self.replace_task_source(task.id, source)
 
@@ -957,7 +1001,7 @@ class MutableRepository(ReadOnlyRepository):
         return not current_config.statuses or status in self.status_assignment_options(config=current_config)
 
     def move_task_to_status(self, task_id: str, status: str) -> TaskRecord:
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         if task.status == status:
             return task
 
@@ -1072,7 +1116,7 @@ class MutableRepository(ReadOnlyRepository):
         return tuple(_write_task_source_batch(self, updates))
 
     def archive_task(self, task_id: str) -> TaskRecord:
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         safe_current_path = self._safe_task_path(task.path)
         archive_root = _mutation_path(self.project.backlog_dir, self.project.backlog_dir / "archive")
         archive_dir = _mutation_path(archive_root, archive_root / "tasks")
@@ -1085,7 +1129,7 @@ class MutableRepository(ReadOnlyRepository):
         return _load_task(target_path)
 
     def complete_task(self, task_id: str) -> TaskRecord:
-        task = self.get_task(task_id)
+        task = self.get_task_for_write(task_id)
         if not _is_done_status(task.status):
             raise TaskMutationError(f'Task {task.id} is not Done. Set status to "Done" before completing it.')
         safe_current_path = self._safe_task_path(task.path)
@@ -1130,8 +1174,8 @@ class MutableRepository(ReadOnlyRepository):
         by_path = self._task_record_for_path(task_id, records)
         root = by_path if by_path is not None else self.get_task(task_id)
         new_root = _normalize_task_id(new_task_id, config.task_prefix)
-        root_key = _reference_key(root.id)
-        if _reference_key(new_root) == root_key:
+        root_key = reference_key(root.id)
+        if reference_key(new_root) == root_key:
             raise TaskMutationError(f"{root.id} already has id {new_root}")
         renames = {root_key: new_root}
         if by_path is None:
@@ -1139,22 +1183,17 @@ class MutableRepository(ReadOnlyRepository):
             for record in records:
                 parts = record.id.strip().split(".", depth)
                 if len(parts) > depth and ids_equivalent(".".join(parts[:depth]), root.id):
-                    renames[_reference_key(record.id)] = f"{new_root}.{parts[-1]}"
+                    renames[reference_key(record.id)] = f"{new_root}.{parts[-1]}"
         # Ids on active branches and in other worktrees (uncommitted ones included)
         # are not in this checkout's files; a rename onto one recreates the collision.
         elsewhere = self._other_checkout_task_files()
         for old_key, target_id in renames.items():
-            carriers = [record for record in records if _reference_key(record.id) == old_key]
-            if len(carriers) > 1 and by_path is None:
-                names = ", ".join(self._display_path(record.path) for record in carriers)
-                raise TaskMutationError(
-                    f"{carriers[0].id} is on {len(carriers)} files ({names}); "
-                    "name the file to renumber, e.g. `task renumber <file> NEW_ID`"
-                )
+            if by_path is None:
+                self._require_unique_id(old_key)
             if self._task_id_is_reserved(target_id):
                 raise TaskMutationError(f"Task id already exists: {target_id}")
             for other_id, name in elsewhere.items():
-                if _reference_key(other_id) == _reference_key(target_id):
+                if reference_key(other_id) == reference_key(target_id):
                     raise TaskMutationError(f"Task id {target_id} is on another active branch or worktree ({name})")
 
         updated_date = _current_task_timestamp(config.include_datetime_in_dates)
@@ -1172,7 +1211,7 @@ class MutableRepository(ReadOnlyRepository):
             frontmatter = record.parsed.frontmatter
             changes: dict[str, object] = {}
             target_path = None
-            new_id = renames.get(_reference_key(record.id)) if record.path.parent in task_dirs else None
+            new_id = renames.get(reference_key(record.id)) if record.path.parent in task_dirs else None
             if by_path is not None and record.path != root.path:
                 new_id = None
             if new_id is not None:
@@ -1197,10 +1236,10 @@ class MutableRepository(ReadOnlyRepository):
                 )
                 continue
             parent = frontmatter.get("parent_task_id")
-            if isinstance(parent, str) and _reference_key(parent) in renames:
-                changes["parent_task_id"] = renames[_reference_key(parent)]
-            dependencies = _frontmatter_string_list(frontmatter.get("dependencies"))
-            repointed = [renames.get(_reference_key(dependency), dependency) for dependency in dependencies]
+            if isinstance(parent, str) and reference_key(parent) in renames:
+                changes["parent_task_id"] = renames[reference_key(parent)]
+            dependencies = parse_dependency_ids(frontmatter.get("dependencies"))
+            repointed = [renames.get(reference_key(dependency), dependency) for dependency in dependencies]
             if repointed != dependencies:
                 changes["dependencies"] = repointed
             if not changes:
@@ -1270,6 +1309,26 @@ class MutableRepository(ReadOnlyRepository):
         task_dir.mkdir(parents=True, exist_ok=True)
         path = task_dir / f"{task_id.lower()} - {_slug_title(title)}.md"
         return self._safe_task_path(path)
+
+
+def _check_edit_fields(task: TaskRecord, expected: dict[str, object]) -> None:
+    """Compare the fields a form edited against the task read under the write lock."""
+    metadata = task.parsed.frontmatter
+    current: dict[str, object] = {
+        "title": task.title,
+        "status": task.status,
+        "description": task.description,
+        "priority": metadata.get("priority"),
+        "milestone": metadata.get("milestone"),
+        "assignees": _frontmatter_string_list(metadata.get("assignee")),
+        "labels": _frontmatter_string_list(metadata.get("labels")),
+        "dependencies": parse_dependency_ids(metadata.get("dependencies")),
+    }
+    for name, value in expected.items():
+        if name not in current:
+            raise TaskMutationError(f"Unknown ifUnchanged field: {name}")
+        if current[name] != value:
+            raise TaskMutationError(f"{task.id} {name} changed. Copy your edits and reopen the task.")
 
 
 def _write_task_source_batch(
@@ -1604,7 +1663,7 @@ def _detect_newline(source: str) -> str:
     return "\r\n" if crlf_count >= bare_lf_count else "\n"
 
 
-def _find_section(parsed: ParsedTaskMarkdown, name: str):
+def _find_section(parsed: ParsedTaskMarkdown, name: str) -> TaskMarkdownSection | None:
     for section_name in _section_lookup_names(name):
         section = parsed.sections.get(section_name)
         if section is not None:
@@ -1710,7 +1769,9 @@ def _append_checklist_items(
     prefix = "".join(lines[:-1])
     if prefix and not prefix.endswith(("\n", "\r\n")):
         prefix = f"{prefix}{newline}"
-    start_index = len(parsed.checklists.get(marker, [])) + 1
+    existing = parsed.checklists.get(marker, [])
+    numbers = (int(item.item_id) for item in existing if item.item_id and item.item_id.isdecimal())
+    start_index = max(len(existing), max(numbers, default=0)) + 1
     appended = "".join(
         f"- [ ] #{index} {item}{newline}"
         for index, item in enumerate(normalized_items, start=start_index)
@@ -1898,13 +1959,7 @@ def _current_task_timestamp(include_datetime: bool = True) -> str:
 
 
 def _normalize_dependency_ids(dependencies: Sequence[str] | None, task_prefix: str = "task") -> list[str]:
-    normalized: list[str] = []
-    for raw_dependency in dependencies or ():
-        for dependency in str(raw_dependency).split(","):
-            trimmed = dependency.strip()
-            if trimmed:
-                normalized.append(_normalize_dependency_id(trimmed, task_prefix))
-    return normalized
+    return [_normalize_dependency_id(item, task_prefix) for item in parse_dependency_ids(dependencies)]
 
 
 def _normalize_metadata_list(values: Sequence[str] | None) -> list[str]:
@@ -2022,20 +2077,6 @@ def _task_ids_equal(left: str, right: str, task_prefix: str = "task") -> bool:
         return ids_equivalent(left, right)
 
 
-def _reference_key(identifier: str) -> str:
-    """Canonical key for graph and membership lookups on a task id.
-
-    ``TASK-7``, ``task-007`` and ``TASK-007`` all collapse to one key, matching
-    what ``get_task`` and the id-reservation check already consider one task.
-    Ids without a ``prefix-number`` shape fall back to a casefolded string.
-    """
-    numeric = numeric_id_key(identifier)
-    if numeric is None:
-        return identifier.strip().casefold()
-    prefix, numbers = numeric
-    return prefix + ".".join(str(number) for number in numbers)
-
-
 def _reject_circular_dependencies(
     task_id: str,
     dependencies: Sequence[str],
@@ -2043,13 +2084,10 @@ def _reject_circular_dependencies(
 ) -> None:
     graph: dict[str, list[str]] = {}
     for task in tasks:
-        raw_dependencies = task.parsed.frontmatter.get("dependencies") or []
-        if isinstance(raw_dependencies, list):
-            graph[_reference_key(task.id)] = [_reference_key(str(dep)) for dep in raw_dependencies]
-        else:
-            graph[_reference_key(task.id)] = []
-    root = _reference_key(task_id)
-    graph[root] = [_reference_key(dependency) for dependency in dependencies]
+        existing = parse_dependency_ids(task.parsed.frontmatter.get("dependencies"))
+        graph[reference_key(task.id)] = [reference_key(dep) for dep in existing]
+    root = reference_key(task_id)
+    graph[root] = [reference_key(dependency) for dependency in dependencies]
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -2071,9 +2109,9 @@ def _reject_circular_dependencies(
 
 
 def _reject_missing_dependencies(dependencies: Sequence[str], tasks: Sequence[TaskRecord]) -> None:
-    existing_ids = {_reference_key(task.id) for task in tasks}
+    existing_ids = {reference_key(task.id) for task in tasks}
     for dependency in dependencies:
-        if _reference_key(dependency) not in existing_ids:
+        if reference_key(dependency) not in existing_ids:
             raise TaskMutationError(f"Dependency not found: {dependency}")
 
 

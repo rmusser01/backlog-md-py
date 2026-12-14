@@ -403,6 +403,7 @@ def test_daemon_mutations_call_expected_tools_and_return_task_views():
                 dependencies=("TASK-2",),
             ),
         )
+        source.edit_task("TASK-1", EditTaskInput(title="New title", if_unchanged={"title": task.title}))
         archived = source.archive_task("TASK-1")
     finally:
         daemon.shutdown()
@@ -442,6 +443,15 @@ def test_daemon_mutations_call_expected_tools_and_return_task_views():
                 "labels": ["tui", "metadata"],
                 "milestone": None,
                 "dependencies": ["TASK-2"],
+            },
+        ),
+        (
+            "task_edit",
+            {
+                "project": str(project.root),
+                "task_id": "TASK-1",
+                "title": "New title",
+                "ifUnchanged": {"title": task.title},
             },
         ),
         ("task_archive", {"project": str(project.root), "task_id": "TASK-1"}),

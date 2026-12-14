@@ -5,6 +5,7 @@ from typing import Callable
 
 from backlog_py.core import editing
 from backlog_py.core.editing import edit_via_scratch_copy
+from backlog_py.core.ids import ids_equivalent, reference_key
 from backlog_py.core.models import BacklogProject
 from backlog_py.tui import install_hint, tui_log_sink
 from backlog_py.runtime.locks import with_project_write_lock
@@ -317,8 +318,8 @@ class BacklogTuiApp(App[None]):
             return
         statuses = move_status_choices(self.project, self.snapshot.statuses)
         self._push_modal(
-            EditTaskDialog(task, statuses),
-            lambda result: self._update_task_result(task.id, result),
+            EditTaskDialog(task, statuses, self.data_source.edit_task),
+            self._update_task_result,
         )
 
     def action_preview_task(self) -> None:
@@ -448,14 +449,10 @@ class BacklogTuiApp(App[None]):
             return
         self._run_mutation(lambda: self.data_source.create_task(input), name="mutation:create")
 
-    def _update_task_result(self, task_id: str, input) -> None:
-        if input is None:
-            return
-        self._run_mutation(
-            lambda: self.data_source.edit_task(task_id, input),
-            reselect_task_id=task_id,
-            name="mutation:update",
-        )
+    def _update_task_result(self, updated: TaskView | None) -> None:
+        if updated is not None:
+            self.reselect_task_id = updated.id
+        self.refresh_board()
 
     def _archive_task_result(self, confirmed: bool) -> None:
         if not confirmed or self.selection.task_id is None:
@@ -601,10 +598,10 @@ class BacklogTuiApp(App[None]):
         if task is None or self.visible_snapshot is None:
             return
         visible_tasks = self._visible_tasks_in_order()
-        by_id = {item.id.casefold(): item for item in visible_tasks}
+        by_id = {reference_key(item.id): item for item in visible_tasks}
         source_task = task
         if self.dependency_jump_source_task_id is not None:
-            remembered_source = by_id.get(self.dependency_jump_source_task_id.casefold())
+            remembered_source = by_id.get(reference_key(self.dependency_jump_source_task_id))
             if remembered_source is not None and _task_depends_on(remembered_source, task.id):
                 source_task = remembered_source
 
@@ -616,7 +613,7 @@ class BacklogTuiApp(App[None]):
         visible_dependencies = [
             dependency_task
             for dependency in source_task.dependencies
-            if (dependency_task := by_id.get(dependency.casefold())) is not None
+            if (dependency_task := by_id.get(reference_key(dependency))) is not None
         ]
         if not visible_dependencies:
             self.dependency_jump_source_task_id = None
@@ -637,10 +634,10 @@ class BacklogTuiApp(App[None]):
         if task is None or self.visible_snapshot is None:
             return
         visible_tasks = self._visible_tasks_in_order()
-        by_id = {item.id.casefold(): item for item in visible_tasks}
+        by_id = {reference_key(item.id): item for item in visible_tasks}
         source_task = task
         if self.dependent_jump_source_task_id is not None:
-            remembered_source = by_id.get(self.dependent_jump_source_task_id.casefold())
+            remembered_source = by_id.get(reference_key(self.dependent_jump_source_task_id))
             if remembered_source is not None and _task_depends_on(task, remembered_source.id):
                 source_task = remembered_source
 
@@ -703,8 +700,7 @@ class BacklogTuiApp(App[None]):
 
 
 def _task_depends_on(task: TaskView, dependency_id: str) -> bool:
-    folded_dependency_id = dependency_id.casefold()
-    return any(dependency.casefold() == folded_dependency_id for dependency in task.dependencies)
+    return any(ids_equivalent(dependency, dependency_id) for dependency in task.dependencies)
 
 
 def run_tui_app(project: BacklogProject) -> None:

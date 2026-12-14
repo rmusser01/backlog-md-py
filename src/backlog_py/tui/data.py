@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from backlog_py.core.decisions import DecisionService
 from backlog_py.core.documents import DocumentService
 from backlog_py.core.models import BacklogConfig, BacklogProject
-from backlog_py.core.repository import MutableRepository, ReadOnlyRepository
+from backlog_py.core.repository import MutableRepository, ReadOnlyRepository, checklist_edit_arguments
 from backlog_py.daemon.lifecycle import DaemonNotRunningError, daemon_status
 from backlog_py.runtime.locks import with_project_write_lock
 from backlog_py.runtime.scan_cache import ProjectScanCache
@@ -158,7 +158,20 @@ class LocalBoardDataSource:
 
     def edit_task(self, task_id: str, input: EditTaskInput) -> TaskView:
         def mutate() -> TaskView:
-            task = MutableRepository(self.project).edit_task(task_id, **_local_edit_arguments(input))
+            task = MutableRepository(self.project).edit_task(
+                task_id,
+                title=input.title,
+                status=input.status,
+                description=input.description,
+                priority=input.priority,
+                clear_priority=input.clear_priority,
+                assignees=input.assignees,
+                labels=input.labels,
+                milestone=input.milestone,
+                clear_milestone=input.clear_milestone,
+                dependencies=input.dependencies,
+                if_unchanged=input.if_unchanged,
+            )
             return task_view_from_record(self.project, task)
 
         return with_project_write_lock(self.project, "tui_task_edit", mutate)
@@ -172,7 +185,8 @@ class LocalBoardDataSource:
 
     def set_checklist_item(self, task_id: str, checklist: str, index: int, *, checked: bool) -> TaskView:
         def mutate() -> TaskView:
-            arguments = _checklist_edit_arguments(checklist, index, checked=checked)
+            _validate_checklist_target(checklist, index)
+            arguments = checklist_edit_arguments(checklist, index, checked=checked)
             task = MutableRepository(self.project).edit_task(task_id, **arguments)
             return task_view_from_record(self.project, task)
 
@@ -584,13 +598,6 @@ def _validate_loopback_http_endpoint(endpoint: str) -> None:
         raise ValueError("Daemon TUI access requires a loopback HTTP endpoint")
 
 
-def _checklist_edit_arguments(checklist: str, index: int, *, checked: bool) -> dict[str, list[int]]:
-    _validate_checklist_target(checklist, index)
-    if checklist == "AC":
-        return {"check_ac" if checked else "uncheck_ac": [index]}
-    return {"check_dod" if checked else "uncheck_dod": [index]}
-
-
 def _daemon_checklist_edit_arguments(checklist: str, index: int, *, checked: bool) -> dict[str, list[int]]:
     _validate_checklist_target(checklist, index)
     if checklist == "AC":
@@ -598,35 +605,17 @@ def _daemon_checklist_edit_arguments(checklist: str, index: int, *, checked: boo
     return {"checkDod" if checked else "uncheckDod": [index]}
 
 
-def _local_edit_arguments(input: EditTaskInput) -> dict[str, object]:
-    arguments: dict[str, object] = {
+def _daemon_edit_arguments(input: EditTaskInput) -> dict[str, object]:
+    fields = {
         "title": input.title,
         "status": input.status,
         "description": input.description,
         "assignees": input.assignees,
         "labels": input.labels,
         "dependencies": input.dependencies,
+        "ifUnchanged": input.if_unchanged,
     }
-    if input.clear_priority:
-        arguments["clear_priority"] = True
-    elif input.priority is not None:
-        arguments["priority"] = input.priority
-    if input.clear_milestone:
-        arguments["clear_milestone"] = True
-    elif input.milestone is not None:
-        arguments["milestone"] = input.milestone
-    return arguments
-
-
-def _daemon_edit_arguments(input: EditTaskInput) -> dict[str, object]:
-    arguments: dict[str, object] = {
-        "title": input.title,
-        "status": input.status,
-        "description": input.description,
-        "assignees": list(input.assignees),
-        "labels": list(input.labels),
-        "dependencies": list(input.dependencies),
-    }
+    arguments: dict[str, object] = {name: value for name, value in fields.items() if value is not None}
     if input.clear_priority:
         arguments["clearPriority"] = True
     elif input.priority is not None:

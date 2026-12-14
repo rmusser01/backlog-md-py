@@ -55,6 +55,21 @@
 
 ### Fixed
 
+- The TUI saves only the task fields you changed. If another writer changed
+  one of those fields, the dialog stays open so you can copy your draft.
+- Browser edits preserve legacy implementation notes. Checklist clicks now
+  check the task revision so a reordered list cannot target the wrong item.
+- Task lookups and `doctor` recognize IDs that differ only in case or zero
+  padding. Ambiguous task edits list the conflicting files and explain how
+  to renumber one by path.
+- Splitting a task respects the parent's active lease. Releasing a lease
+  on terminal work leaves it terminal. Run history reads and preserves
+  Windows line endings, including when older entries are removed.
+- Document updates reject IDs already assigned to another document.
+- Renumbering and cycle checks recognize scalar and comma-separated
+  dependencies. TUI dependency indicators and navigation match padded IDs.
+- Adding acceptance criteria or Definition of Done items after a removal
+  preserves the remaining item numbers and avoids duplicates.
 - A cached project scan (browser, MCP server, daemon, TUI) no longer re-reads
   every task file about two seconds after any write. A recently written file
   is fingerprinted by its content, and that hash used to drop out of the

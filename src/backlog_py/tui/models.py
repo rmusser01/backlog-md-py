@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Mapping, Sequence
 
+from backlog_py.core.ids import parse_dependency_ids, reference_key
 from backlog_py.core.models import BacklogProject, ParsedTaskMarkdown
 from backlog_py.core.repository import ReadOnlyRepository, TaskRecord
 from backlog_py.markdown.task_parser import parse_task_markdown
@@ -151,16 +152,19 @@ class CreateTaskInput:
 
 @dataclass(frozen=True)
 class EditTaskInput:
-    title: str
-    status: str
-    description: str = ""
+    """A partial edit. An empty string or tuple clears an explicitly edited field."""
+
+    title: str | None = None
+    status: str | None = None
+    description: str | None = None
     priority: str | None = None
     clear_priority: bool = False
-    assignees: tuple[str, ...] = ()
-    labels: tuple[str, ...] = ()
+    assignees: tuple[str, ...] | None = None
+    labels: tuple[str, ...] | None = None
     milestone: str | None = None
     clear_milestone: bool = False
-    dependencies: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] | None = None
+    if_unchanged: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,7 +216,7 @@ def _task_view_from_record(
         assignees=_string_tuple(frontmatter.get("assignee")),
         labels=_string_tuple(frontmatter.get("labels")),
         milestone=_optional_string(frontmatter.get("milestone")),
-        dependencies=_string_tuple(frontmatter.get("dependencies")),
+        dependencies=tuple(parse_dependency_ids(frontmatter.get("dependencies"))),
         acceptance_criteria=checklist_items_from_parsed(parsed, "AC"),
         definition_of_done=checklist_items_from_parsed(parsed, "DOD"),
         raw_source=task.raw_source,
@@ -257,7 +261,7 @@ def task_view_from_mcp_payload(project: BacklogProject, payload: Mapping[str, ob
         assignees=_string_tuple(_first_present(payload, "assignees", "assignee", default=frontmatter.get("assignee"))),
         labels=_string_tuple(payload.get("labels", frontmatter.get("labels"))),
         milestone=_optional_string(payload.get("milestone", frontmatter.get("milestone"))),
-        dependencies=_string_tuple(payload.get("dependencies", frontmatter.get("dependencies"))),
+        dependencies=tuple(parse_dependency_ids(payload.get("dependencies", frontmatter.get("dependencies")))),
         acceptance_criteria=_payload_checklist(payload.get("acceptance_criteria"))
         or _payload_checklist(payload.get("acceptanceCriteria"))
         or (() if parsed is None else checklist_items_from_parsed(parsed, "AC")),
@@ -338,8 +342,9 @@ def create_status_choices(project: BacklogProject, board_statuses: Sequence[str]
 
 
 def dependency_states(snapshot: BoardSnapshot) -> Mapping[str, DependencyState]:
+    by_id = _dependency_targets(snapshot)
     return {
-        task.id: dependency_state_for_task(snapshot, task)
+        task.id: _dependency_state(task, by_id)
         for tasks in snapshot.columns.values()
         for task in tasks
         if task.dependencies
@@ -349,16 +354,23 @@ def dependency_states(snapshot: BoardSnapshot) -> Mapping[str, DependencyState]:
 def dependency_state_for_task(snapshot: BoardSnapshot, task: TaskView) -> DependencyState:
     if not task.dependencies:
         return DependencyState(total=0)
-    by_id = {
-        item.id.casefold(): item
+    return _dependency_state(task, _dependency_targets(snapshot))
+
+
+def _dependency_targets(snapshot: BoardSnapshot) -> dict[str, TaskView]:
+    return {
+        reference_key(item.id): item
         for tasks in snapshot.columns.values()
         for item in tasks
     }
+
+
+def _dependency_state(task: TaskView, by_id: Mapping[str, TaskView]) -> DependencyState:
     complete: list[str] = []
     open_dependencies: list[str] = []
     missing: list[str] = []
     for dependency in task.dependencies:
-        dependency_task = by_id.get(dependency.casefold())
+        dependency_task = by_id.get(reference_key(dependency))
         if dependency_task is None:
             missing.append(dependency)
         elif _is_complete_dependency_status(dependency_task.status):

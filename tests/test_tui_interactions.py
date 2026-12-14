@@ -156,6 +156,16 @@ async def test_update_dialog_edits_selected_task_metadata():
                 milestone=None,
                 clear_milestone=True,
                 dependencies=("TASK-2",),
+                if_unchanged={
+                    "title": "Editable",
+                    "status": "To Do",
+                    "description": "Current description",
+                    "priority": "high",
+                    "assignees": ["alice"],
+                    "labels": ["old"],
+                    "milestone": "Release 1",
+                    "dependencies": [],
+                },
             ),
         )
     ]

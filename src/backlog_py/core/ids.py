@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 
 _NUMERIC_ID_RE = re.compile(r"(?P<prefix>.*-)(?P<nums>\d+(?:\.\d+)*)")
@@ -19,6 +20,28 @@ def numeric_id_key(identifier: str) -> tuple[str, tuple[int, ...]] | None:
     prefix = match.group("prefix").casefold()
     nums = tuple(int(part) for part in match.group("nums").split("."))
     return (prefix, nums)
+
+
+def reference_key(identifier: str) -> str:
+    """Canonical key for graph and membership lookups on a task id.
+
+    ``TASK-7``, ``task-007`` and ``TASK-007`` all collapse to one key, matching
+    what ``get_task`` and the id-reservation check already consider one task.
+    Ids without a ``prefix-number`` shape fall back to a casefolded string.
+    """
+    numeric = numeric_id_key(identifier)
+    if numeric is None:
+        return identifier.strip().casefold()
+    prefix, numbers = numeric
+    return prefix + ".".join(str(number) for number in numbers)
+
+
+def parse_dependency_ids(value: object) -> list[str]:
+    """Read dependencies written as YAML lists, scalars or comma-separated values."""
+    if value is None:
+        return []
+    items = value if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)) else [value]
+    return [part.strip() for item in items for part in str(item).split(",") if part.strip()]
 
 
 def ids_equivalent(left: str, right: str) -> bool:

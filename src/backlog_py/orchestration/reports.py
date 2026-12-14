@@ -4,7 +4,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Sequence
 
-from backlog_py.core.repository import ReadOnlyRepository, TaskRecord, _reference_key
+from backlog_py.core.ids import parse_dependency_ids, reference_key
+from backlog_py.core.repository import ReadOnlyRepository, TaskRecord
 from backlog_py.orchestration.history import parse_run_history
 from backlog_py.orchestration.models import (
     OrchestrationPolicy,
@@ -30,7 +31,7 @@ def list_eligible_tasks(
         task
         for task in tasks
         if active_policy.is_claimable(status_key := effective_status_key(task))
-        and not _is_terminal_status(task, status_key, active_policy)
+        and not is_terminal_status(task, status_key, active_policy)
         and not validate_orchestration(task, active_policy)
         and not _has_active_lease(task, current_time)
         and _dependencies_complete(task, complete_keys)
@@ -117,7 +118,7 @@ def categorize_task(
     return _categorize_task(
         task,
         policy=policy,
-        complete_keys={_reference_key(task_id) for task_id in complete_task_ids},
+        complete_keys={reference_key(task_id) for task_id in complete_task_ids},
         now=now,
         run_history_issues=run_history_issues,
         project_root=project_root,
@@ -142,13 +143,13 @@ def _categorize_task(
         *validate_orchestration(task, policy),
         *run_history_issues,
     ]
-    dependency_ids = _frontmatter_string_list(task.parsed.frontmatter.get("dependencies"))
+    dependency_ids = parse_dependency_ids(task.parsed.frontmatter.get("dependencies"))
     lease_owner = orchestration.lease_owner if orchestration is not None else None
     lease_expires_at = orchestration.lease_expires_at if orchestration is not None else None
 
     if validation_issues:
         category = "invalid"
-    elif in_completed_bucket or _is_terminal_status(task, status_key, policy):
+    elif in_completed_bucket or is_terminal_status(task, status_key, policy):
         category = "terminal"
     elif _has_active_lease(task, now):
         category = "claimed"
@@ -197,11 +198,11 @@ def _complete_task_keys(
     completed_tasks: Sequence[TaskRecord],
     policy: OrchestrationPolicy,
 ) -> set[str]:
-    keys = {_reference_key(task.id) for task in completed_tasks}
+    keys = {reference_key(task.id) for task in completed_tasks}
     keys.update(
-        _reference_key(task.id)
+        reference_key(task.id)
         for task in tasks
-        if _is_terminal_status(task, effective_status_key(task), policy)
+        if is_terminal_status(task, effective_status_key(task), policy)
     )
     return keys
 
@@ -219,8 +220,8 @@ def _run_history_validation_issues(task: TaskRecord) -> list[ValidationIssue]:
 
 
 def _dependencies_complete(task: TaskRecord, complete_keys: set[str]) -> bool:
-    dependencies = _frontmatter_string_list(task.parsed.frontmatter.get("dependencies"))
-    return all(_reference_key(dependency) in complete_keys for dependency in dependencies if dependency.strip())
+    dependencies = parse_dependency_ids(task.parsed.frontmatter.get("dependencies"))
+    return all(reference_key(dependency) in complete_keys for dependency in dependencies if dependency.strip())
 
 
 def _has_active_lease(task: TaskRecord, now: datetime) -> bool:
@@ -237,26 +238,6 @@ def _has_stale_lease(task: TaskRecord, now: datetime) -> bool:
         return False
     expires_at = _parse_datetime(orchestration.lease_expires_at)
     return expires_at is not None and expires_at <= now
-
-
-def _frontmatter_string_list(value: object) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return _split_values([value])
-    if isinstance(value, Sequence):
-        return _split_values(str(item) for item in value)
-    return [str(value)]
-
-
-def _split_values(values: Sequence[str]) -> list[str]:
-    normalized: list[str] = []
-    for raw_value in values:
-        for value in str(raw_value).split(","):
-            stripped = value.strip()
-            if stripped:
-                normalized.append(stripped)
-    return normalized
 
 
 def _parse_datetime(value: object) -> datetime | None:
@@ -285,7 +266,7 @@ def _coerce_now(now: datetime | None) -> datetime:
 _COMPLETE_STATUS_KEYS = {"done", "complete", "completed"}
 
 
-def _is_terminal_status(task: TaskRecord, status_key: str, policy: OrchestrationPolicy) -> bool:
+def is_terminal_status(task: TaskRecord, status_key: str, policy: OrchestrationPolicy) -> bool:
     return policy.is_terminal(status_key) or _is_complete_status(task.status)
 
 

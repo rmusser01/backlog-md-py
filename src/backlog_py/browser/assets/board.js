@@ -1,5 +1,6 @@
     let draggedTaskId = null;
     const taskDialog = document.getElementById("task-dialog");
+    const checklistMessage = document.getElementById("task-dialog-checklist-message");
     const taskCreateDialog = document.getElementById("task-create-dialog");
     const taskCreateForm = document.getElementById("task-create-form");
     const taskEditDialog = document.getElementById("task-edit-dialog");
@@ -640,6 +641,12 @@
       return true;
     }
 
+    function setChecklistBusy(busy) {
+      taskDialog.querySelectorAll("input[data-checklist-index]").forEach(control => {
+        control.disabled = busy;
+      });
+    }
+
     function renderChecklist(id, items, section, mutable) {
       const list = document.getElementById(id);
       if (!list) return;
@@ -1167,7 +1174,11 @@
         return;
       }
       const task = await response.json();
-      if (taskDialog) taskDialog.dataset.taskId = task.id;
+      if (taskDialog) {
+        taskDialog.dataset.taskId = task.id;
+        taskDialog.dataset.revision = task.revision;
+      }
+      if (checklistMessage) checklistMessage.textContent = "";
       setText("task-dialog-title", `${task.id} - ${task.title}`);
       setText("task-dialog-status", task.status);
       setText("task-dialog-queue-category", task.queueCategory);
@@ -1604,17 +1615,27 @@
       const section = checkbox?.dataset.checklistSection;
       const index = Number(checkbox?.dataset.checklistIndex);
       if (!taskId || !section || !Number.isInteger(index)) return;
-      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/checklist`, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({section, index, checked: checkbox.checked}),
-      });
-      if (!response.ok) {
-        console.error(await response.text());
+      const revision = taskDialog.dataset.revision;
+      setChecklistBusy(true);
+      if (checklistMessage) checklistMessage.textContent = "";
+      let payload;
+      try {
+        const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/checklist`, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({section, index, checked: checkbox.checked, revision}),
+        });
+        if (!response.ok) throw new Error(await responseErrorMessage(response, "Unable to update checklist"));
+        payload = await response.json();
+      } catch (error) {
+        if (!taskDialog.contains(checkbox)) return;
         checkbox.checked = !checkbox.checked;
+        setChecklistBusy(false);
+        setText("task-dialog-checklist-message", error instanceof Error ? error.message : "Unable to update checklist");
         return;
       }
-      const payload = await response.json();
+      if (!taskDialog.contains(checkbox)) return;
+      taskDialog.dataset.revision = payload.task.revision;
       setText("task-dialog-updated", payload.task.updatedDate);
       renderChecklist(
         "task-dialog-acceptance",

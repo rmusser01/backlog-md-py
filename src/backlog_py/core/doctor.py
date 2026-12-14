@@ -14,8 +14,9 @@ from pathlib import Path
 
 import yaml
 
+from backlog_py.core.ids import reference_key
 from backlog_py.core.models import BacklogProject
-from backlog_py.core.repository import _atomic_write_text
+from backlog_py.core.repository import _atomic_write_text, _load_task
 from backlog_py.markdown.task_parser import TaskMarkdownParseError, parse_task_markdown
 
 _TITLE_LINE_RE = re.compile(r"^title:(?P<value>.*)$")
@@ -62,26 +63,20 @@ def task_directories(project: BacklogProject) -> tuple[Path, ...]:
 def diagnose(project: BacklogProject) -> DoctorReport:
     """Find task files that cannot be parsed, and ids claimed by several files."""
     unreadable: list[BrokenTaskFile] = []
-    by_id: dict[str, list[Path]] = {}
+    by_id: dict[str, tuple[str, list[Path]]] = {}
 
     for path in _task_files(project):
         try:
-            source = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            unreadable.append(BrokenTaskFile(path, str(exc)))
-            continue
-        try:
-            parsed = parse_task_markdown(source)
+            task_id = _load_task(path).id
         except (ValueError, OSError) as exc:
             unreadable.append(BrokenTaskFile(path, str(exc)))
             continue
-        task_id = str(parsed.frontmatter.get("id", "")).strip()
-        if task_id:
-            by_id.setdefault(task_id.casefold(), []).append(path)
+        _, paths = by_id.setdefault(reference_key(task_id), (task_id, []))
+        paths.append(path)
 
     duplicates = tuple(
-        DuplicateTaskId(task_id=_display_id(paths), paths=tuple(paths))
-        for _, paths in sorted(by_id.items())
+        DuplicateTaskId(task_id=task_id, paths=tuple(paths))
+        for _, (task_id, paths) in sorted(by_id.items())
         if len(paths) > 1
     )
     return DoctorReport(unreadable=tuple(unreadable), duplicate_ids=duplicates)
@@ -234,15 +229,3 @@ def _task_files(project: BacklogProject) -> list[Path]:
                 continue
             files.append(path)
     return files
-
-
-def _display_id(paths: list[Path]) -> str:
-    for path in paths:
-        try:
-            parsed = parse_task_markdown(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        task_id = str(parsed.frontmatter.get("id", "")).strip()
-        if task_id:
-            return task_id
-    return ""

@@ -416,6 +416,11 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
                     "description": "Refuse the edit and write nothing unless the task's current status is exactly this.",
                 },
                 "if_status": {"type": "string", "description": "Alias for ifStatus."},
+                "ifUnchanged": _metadata_schema(
+                    "Require matching original values for title, status, description, priority, milestone, "
+                    "assignees, labels or dependencies. Use arrays for the last three."
+                ),
+                "if_unchanged": _metadata_schema("Alias for ifUnchanged."),
                 "acceptanceCriteria": _string_or_string_array_schema(
                     "Acceptance criteria to add; alias for acceptanceCriteriaAdd."
                 ),

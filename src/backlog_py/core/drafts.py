@@ -8,7 +8,7 @@ from typing import Sequence
 from loguru import logger
 
 from backlog_py.core.errors import NotFoundError
-from backlog_py.core.ids import format_numbered_id, ids_equivalent
+from backlog_py.core.ids import format_numbered_id, ids_equivalent, parse_dependency_ids
 from backlog_py.core.models import BacklogProject
 from backlog_py.security.paths import assert_trusted_subpath
 from backlog_py.core.repository import (
@@ -19,7 +19,6 @@ from backlog_py.core.repository import (
     _atomic_write_text,
     _current_task_timestamp,
     _definition_of_done_for_create,
-    _frontmatter_string_list,
     _load_task,
     _mutation_path,
     _new_task_source,
@@ -171,20 +170,15 @@ class DraftService:
         # Local working tree only: an active-branch snapshot could otherwise
         # write another branch's content into the new draft (and unlink the
         # local file), losing local edits.
-        repository = ReadOnlyRepository(
-            self.project,
-            refresh_remote_refs=False,
-            include_active_branch_snapshots=False,
-        )
-        task = repository.get_task(task_id)
+        repository = MutableRepository(self.project, refresh_remote_refs=False)
+        task = repository.get_task_for_write(task_id)
         task_prefix = self.project.config.task_prefix
         for path, record_id, frontmatter in repository._local_task_frontmatters():
             if path == task.path:
                 continue
             parent = frontmatter.get("parent_task_id")
-            dependencies = _frontmatter_string_list(frontmatter.get("dependencies"))
             references = [str(parent)] if parent is not None else []
-            references.extend(dependency for value in dependencies for dependency in value.split(","))
+            references.extend(parse_dependency_ids(frontmatter.get("dependencies")))
             if any(_task_ids_equal(reference, task.id, task_prefix) for reference in references):
                 raise TaskMutationError(f"Cannot demote {task.id}: {record_id} still references it")
         draft_id = self._next_draft_id()

@@ -141,6 +141,10 @@ class DocumentService:
                 frontmatter.pop(key, None)
             else:
                 frontmatter[key] = value
+        new_id = frontmatter.get("id")
+        if new_id is not None and (document.id is None or str(new_id).casefold() != document.id.casefold()):
+            if self._document_id_exists(str(new_id)):
+                raise DocumentMutationError(f"Document id already exists: {new_id}")
         has_frontmatter = parse_task_markdown(document.raw_source).raw_frontmatter is not None
         if not has_frontmatter and title is None and not metadata_updates:
             source = document.raw_source if content is None else _render_plain_document(content)
